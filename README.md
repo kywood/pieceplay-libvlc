@@ -104,8 +104,9 @@ Chromecast 송출(`stream_out_chromecast`)은 TLS 클라이언트가 있어야 �
     `"duration"`(초)을 넣는다(길이는 chromecast demux filter가 meta extra로 넘긴다). 미디어 플레이어의
     `volume`·`mute` 변수(`libvlc_audio_set_volume()`이 유휴 오디오 출력을 거쳐 바꾼다)를 따라가
     `SET_VOLUME`(0..1, muted)을 보낸다.
-  - `libvlc/patches/0025`: 시험용 디버그 로그(`pieceplay-cc:` 접두어, 숫자와 상태 값만). 보낸 LOAD·SET_VOLUME·PLAY·PAUSE,
-    받은 MEDIA_STATUS·RECEIVER_STATUS. 출시 빌드에서는 이 패치를 뺀다.
+  - `libvlc/patches-test/0025`: 시험용 디버그 로그(`pieceplay-cc:` 접두어, 숫자와 상태 값만). 보낸 LOAD·SET_VOLUME·PLAY·PAUSE,
+    받은 MEDIA_STATUS·RECEIVER_STATUS. `libvlc/patches/`가 아니라 `libvlc/patches-test/`에 있어 `PIECEPLAY_TEST_PATCHES=1`
+    (Actions 수동 실행의 `test_patches`)일 때만 적용된다. 정식 빌드는 적용하지 않고, `get-vlc.sh`가 적용 목록을 로그에 남긴다.
 
 ## 재현 빌드(GitHub Actions)
 
