@@ -96,6 +96,8 @@ Chromecast 송출(`stream_out_chromecast`)은 TLS 클라이언트가 있어야 �
   명시적으로 끈다(aribb24는 기본 목록에서 꺼져 있고 asdcplib은 Android에서 빌드되지 않는다).
 - configure: `--enable-gnutls --enable-chromecast --disable-live555 --disable-srt`. GPL 모듈 끄기·블랙리스트·GPL
   검사(contrib 라이브러리, `lib*_plugin.a`, `.so`, 링크된 소스)는 `a`와 같다.
+  GNU MP·Nettle·gnulib의 "LGPLv3 또는 GPLv2" 이중 라이선스 파일은 그 허가 문장 그대로일 때만 `lgpl3-option`(LGPLv3로 사용)으로
+  통과시킨다(`buildsystem/pieceplay-gpl-sources.py`의 `LGPL3_OPTION`). GPL 전용 파일은 계속 실패다.
 - nettle·gmp는 "LGPLv3 또는 GPLv2" 조건이다. 배포 전에 법률 확인이 필요하므로 이 프로필로 Release를 내지 않는다.
 - 빌드: `./buildsystem/pieceplay-docker-build.sh arm64 t`. AAR을 arm64만으로 만들 때는
   `PIECEPLAY_AAR_ABIS=arm64-v8a ./buildsystem/pieceplay-docker-aar.sh`.
