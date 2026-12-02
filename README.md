@@ -11,7 +11,7 @@ GPL 구성요소를 뺀 LibVLC for Android 빌드와 그 소스다. PiecePlay �
 |---|---|---|
 | libvlcjni (Java/JNI 바인딩, 빌드 스크립트) | https://code.videolan.org/videolan/libvlcjni | 브랜치 `libvlcjni-3.x`, 커밋 `81bb02b` ("Bump vlc 3 version", Maven `org.videolan.android:libvlc-all:3.7.5`에 해당) |
 | VLC | https://code.videolan.org/videolan/vlc | 브랜치 `3.0.x`, 커밋 `ac6c2a405d652b5576128ceb9fec2c342f0e83ec` |
-| VLC 패치 | 이 저장소 `libvlc/patches/0001`~`0024`, `0026` | `0001`~`0020`은 libvlcjni 원본 그대로, `0021`(재현 빌드)·`0022`(FFmpeg aarch64 GPL 파일 제외)·`0023`(mp4 단일 트랙 미리 읽기)·`0024`(Chromecast 길이·볼륨)·`0026`(Chromecast 로그에서 URL·제목 제외)은 이 저장소에서 더한 것. 시험용 `libvlc/patches-test/`는 정식 빌드에 적용하지 않는다. `buildsystem/get-vlc.sh`가 `git am`으로 적용한다 |
+| VLC 패치 | 이 저장소 `libvlc/patches/0001`~`0024`, `0026`, `0028` | `0001`~`0020`은 libvlcjni 원본 그대로, `0021`(재현 빌드)·`0022`(FFmpeg aarch64 GPL 파일 제외)·`0023`(mp4 단일 트랙 미리 읽기)·`0024`(Chromecast 길이·볼륨)·`0026`(Chromecast 로그에서 URL·제목 제외)·`0028`(Chromecast 실행 취소 시 1회 재시도)은 이 저장소에서 더한 것. 시험용 `libvlc/patches-test/`는 정식 빌드에 적용하지 않는다. `buildsystem/get-vlc.sh`가 `git am`으로 적용한다 |
 | contrib(외부 라이브러리) | VLC `contrib/src/*` 규칙이 받는 각 프로젝트의 원본 tarball | `make fetch`가 받는다. 체크섬은 VLC `contrib/src/*/SHA512SUMS` |
 
 이 저장소의 `main`은 libvlcjni 원본 이력 위에 아래 패치 커밋만 더한 것이다(`git log 81bb02b..main`).
@@ -59,6 +59,7 @@ GPL 구성요소를 뺀 LibVLC for Android 빌드와 그 소스다. PiecePlay �
 | `Add VLC patch 0024 ...` | `libvlc/patches/0024`: Chromecast LOAD를 `"streamType":"BUFFERED"`로 보내고 입력 길이를 알면 `"duration"`(초)을 넣는다(demux filter가 meta extra로 넘김). 미디어 플레이어의 `volume`·`mute` 변수를 따라가 `SET_VOLUME`(0..1)을 보낸다(`libvlc_audio_set_volume()`이 유휴 오디오 출력을 거쳐 이 변수를 바꾼다) |
 | `Move VLC patch 0025 (debug logs) to libvlc/patches-test ...` | 시험용 디버그 로그 패치는 `libvlc/patches-test/`에 두고 `PIECEPLAY_TEST_PATCHES=1`일 때만 적용한다. `get-vlc.sh`가 적용한 패치 목록을 로그에 남긴다 |
 | `Add VLC patch 0026 ...` | `libvlc/patches/0026`: chromecast 모듈의 디버그 로그가 Cast 메시지 내용(스트림 URL, 제목)을 남기지 않는다. `sendMessage`·`processMessage`는 namespace만, 전송 실패 경고도 namespace만 남기고, 스트림 URL 로그 줄은 뺀다(번호 `0025`는 `libvlc/patches-test/`의 시험용 패치) |
+| `Add VLC patch 0028 ...` | `libvlc/patches/0028`: 수신기가 첫 LAUNCH를 `LAUNCH_ERROR` reason `CANCELLED`로 돌려주면 1초 뒤 한 번만 다시 보낸다(사용자 허용 직후 첫 실행이 취소되고 다음 실행은 되는 수신기 대응). 다른 reason이나 두 번째 실패는 전과 같이 끝낸다 |
 
 빠지는 기능: Lua 플레이리스트 파서(유튜브 등), TLS(`--license a`만. `t`에는 있다)·RTSP·RIST 스트리밍, DVD, zvbi(텔레텍스트는 `telx`가 대신함), 일부 오디오·비디오 필터
 (회전, 디인터레이스, 노이즈 제거, 채널 다운믹스 필터), RTP 송출. PiecePlay는 `http://127.0.0.1` 스트림과
@@ -113,7 +114,7 @@ Chromecast 송출(`stream_out_chromecast`)은 TLS 클라이언트가 있어야 �
   `PIECEPLAY_AAR_ABIS=arm64-v8a ./buildsystem/pieceplay-docker-aar.sh`.
 - VLC 패치 `0024`(Chromecast 길이·볼륨)는 위 패치 표에 있다.
   - `libvlc/patches-test/0025`: 시험용 디버그 로그(`pieceplay-cc:` 접두어, 숫자와 상태 값만). 보낸 LOAD·SET_VOLUME·PLAY·PAUSE,
-    받은 MEDIA_STATUS·RECEIVER_STATUS. `libvlc/patches/`가 아니라 `libvlc/patches-test/`에 있어 `PIECEPLAY_TEST_PATCHES=1`
+    받은 MEDIA_STATUS(idleReason 포함)·RECEIVER_STATUS·LAUNCH_ERROR(reason, 재시도 여부). `libvlc/patches/`가 아니라 `libvlc/patches-test/`에 있어 `PIECEPLAY_TEST_PATCHES=1`
     (Actions 수동 실행의 `test_patches`)일 때만 적용된다. 정식 빌드는 적용하지 않고, `get-vlc.sh`가 적용 목록을 로그에 남긴다.
 
 ## 재현 빌드(GitHub Actions)

@@ -153,7 +153,29 @@ def classify(path):
     return "dual" if ALTERNATIVE.search(head) else "gpl"
 
 
+# GnuTLS assembly generated from OpenSSL CRYPTOGAMS (Andy Polyakov): BSD-3-Clause, "ALTERNATIVELY"
+# the GPL. Used under the BSD-3-Clause (like rndjent.c and keccak-amd64-avx512.S above). Allowed only
+# inside gnutls lib/accelerated/ and only with the exact CRYPTOGAMS licence text (after FOLD); the
+# x86 and x86_64 builds link lib/accelerated/x86/elf/*.s (aesni, ghash, padlock, sha*-ssse3).
+CRYPTOGAMS_DIR = "/gnutls/lib/accelerated/"
+CRYPTOGAMS_BSD = re.compile(
+    rb"Andy Polyakov <appro@openssl\.org> All rights reserved\. Redistribution and use in source and "
+    rb"binary forms, with or without modification, are permitted provided that the following "
+    rb"conditions are met: .*ALTERNATIVELY, provided that this notice is retained in full, this product "
+    rb"may be distributed under the terms of the GNU General Public License \(GPL\), in which case the "
+    rb"provisions of the GPL apply INSTEAD OF those given above\.", re.S)
+
+
+def cryptogams_bsd(path):
+    if CRYPTOGAMS_DIR not in path:
+        return False
+    with open(path, "rb") as fh:
+        return bool(CRYPTOGAMS_BSD.search(FOLD.sub(b" ", fh.read(6000))))
+
+
 def allowed(kind, path):
+    if kind == "dual" and cryptogams_bsd(path):
+        return True
     return any(path.endswith(suffix) for suffix in ALLOWED.get(kind, {}))
 
 
