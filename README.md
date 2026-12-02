@@ -99,6 +99,11 @@ Chromecast 송출(`stream_out_chromecast`)은 TLS 클라이언트가 있어야 �
 - nettle·gmp는 "LGPLv3 또는 GPLv2" 조건이다. 배포 전에 법률 확인이 필요하므로 이 프로필로 Release를 내지 않는다.
 - 빌드: `./buildsystem/pieceplay-docker-build.sh arm64 t`. AAR을 arm64만으로 만들 때는
   `PIECEPLAY_AAR_ABIS=arm64-v8a ./buildsystem/pieceplay-docker-aar.sh`.
+- 시험용 VLC 패치(위 패치 표에는 아직 넣지 않았다. 출시할 때 표와 "0001~0023" 범위를 고친다):
+  - `libvlc/patches/0024`: Chromecast LOAD를 `"streamType":"BUFFERED"`로 보내고, 입력 길이를 알면
+    `"duration"`(초)을 넣는다(길이는 chromecast demux filter가 meta extra로 넘긴다). 미디어 플레이어의
+    `volume`·`mute` 변수(`libvlc_audio_set_volume()`이 유휴 오디오 출력을 거쳐 바꾼다)를 따라가
+    `SET_VOLUME`(0..1, muted)을 보낸다.
 
 ## 재현 빌드(GitHub Actions)
 
