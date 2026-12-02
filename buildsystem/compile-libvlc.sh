@@ -325,6 +325,14 @@ avlc_gpl_check_contribs()
 avlc_gpl_check_sources()
 {
     avlc_gpl_gate_enabled || return 0
+    if [ "$AVLC_CONTRIB_LICENSE" = "t" ]; then
+        # Test profile only: nettle/gmp/gnutls headers ("LGPLv3 or GPLv2") need a legal
+        # review, so the findings are reported (out/gpl-sources-<abi>.tsv) without failing.
+        mkdir -p "$LIBVLCJNI_SRC_DIR/out"
+        python3 -I "$AVLC_GPL_SOURCES" "$1" "$LIBVLCJNI_SRC_DIR/out/gpl-sources-${ANDROID_ABI}.tsv" \
+            || echo "GPL source check: findings reported only (--license t, test build): $1"
+        return 0
+    fi
     python3 -I "$AVLC_GPL_SOURCES" "$1" || { echo "GPL source check failed: $1"; exit 1; }
 }
 

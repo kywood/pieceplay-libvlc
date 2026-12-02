@@ -11,6 +11,11 @@
 # Outputs (workflow artifacts): the rebuilt AAR with SHA256SUMS and the
 # comparison report, per-ABI build logs, and the contrib source tarballs
 # that the build downloaded (the sources of the bundled libraries).
+#
+# Manual runs can pick the license profile and the ABIs. The defaults (a, all)
+# are the release build above. license t (test only, a + GnuTLS) reports the
+# GPL source check instead of failing and skips the release comparison, as does
+# a single-ABI run.
 name: Reproduce AAR
 
 on:
@@ -23,6 +28,16 @@ on:
         description: Fail when a native library is not byte-identical to the release
         type: boolean
         default: false
+      license:
+        description: "License profile for compile-libvlc.sh: a (release) or t (test only: a + GnuTLS, GPL source check reported only, no release comparison)"
+        type: choice
+        options: [a, t]
+        default: a
+      abis:
+        description: ABIs to build (all = the four of a release; a single ABI skips the release comparison)
+        type: choice
+        options: [all, arm64-v8a, x86_64, armeabi-v7a, x86]
+        default: all
   pull_request:
     paths:
       - .github/workflows/reproduce.yml
@@ -45,6 +60,9 @@ env:
   IMAGE_32: registry.videolan.org/vlc-debian-android-3.0:20260701183656
   IMAGE_32_DIGEST: sha256:b3bc028e3c7cb62d2f9910487a8835c02c13c5d2d8dcf09156dd09dd6f2eddca
   REFERENCE_TAG: ${{ inputs.reference_tag || '3.7.5-lgpl.1' }}
+  # Pull requests have no inputs and use the release defaults.
+  LICENSE_PROFILE: ${{ inputs.license || 'a' }}
+  ABI_SELECTION: ${{ inputs.abis || 'all' }}
 
 jobs:
   build:
@@ -54,11 +72,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { abi: arm64, abi_dir: arm64-v8a, bits: 64 }
-          - { abi: x86_64, abi_dir: x86_64, bits: 64 }
-          - { abi: arm, abi_dir: armeabi-v7a, bits: 32 }
-          - { abi: x86, abi_dir: x86, bits: 32 }
+        # "all" (the default) is the four ABIs of a release, in the same order as before.
+        include: ${{ fromJSON('{"all":[{"abi":"arm64","abi_dir":"arm64-v8a","bits":64},{"abi":"x86_64","abi_dir":"x86_64","bits":64},{"abi":"arm","abi_dir":"armeabi-v7a","bits":32},{"abi":"x86","abi_dir":"x86","bits":32}],"arm64-v8a":[{"abi":"arm64","abi_dir":"arm64-v8a","bits":64}],"x86_64":[{"abi":"x86_64","abi_dir":"x86_64","bits":64}],"armeabi-v7a":[{"abi":"arm","abi_dir":"armeabi-v7a","bits":32}],"x86":[{"abi":"x86","abi_dir":"x86","bits":32}]}')[inputs.abis || 'all'] }}
     steps:
       - name: Free disk space
         # The image is ~8 GB unpacked and the build tree ~6 GB; a standard
@@ -87,7 +102,7 @@ jobs:
       - name: Build ${{ matrix.abi_dir }}
         run: |
           mkdir -p out
-          ./buildsystem/pieceplay-docker-build.sh ${{ matrix.abi }} 2>&1 | tee out/build-${{ matrix.abi_dir }}.log
+          ./buildsystem/pieceplay-docker-build.sh ${{ matrix.abi }} "$LICENSE_PROFILE" 2>&1 | tee out/build-${{ matrix.abi_dir }}.log
           test "${PIPESTATUS[0]}" = 0
         shell: bash
 
@@ -108,6 +123,35 @@ jobs:
           fi
           cat out/build-${{ matrix.abi_dir }}.txt
           df -h /
+
+      - name: Report the GPL source check and module list (license t)
+        # Test profile only: compile-libvlc.sh writes out/gpl-sources-<abi>.tsv instead of
+        # failing. Summarise it and keep the static module list next to the build log.
+        if: always() && env.LICENSE_PROFILE == 't'
+        run: |
+          cp vlc/build-android-*/ndk/libvlcjni-modules.c out/libvlcjni-modules-${{ matrix.abi_dir }}.c || true
+          tsv=out/gpl-sources-${{ matrix.abi_dir }}.tsv
+          summary=out/gpl-sources-summary-${{ matrix.abi_dir }}.txt
+          if [ -f "$tsv" ]; then
+            {
+              echo "GPL source check (reported only, --license t), ${{ matrix.abi_dir }}"
+              cut -f1 "$tsv" | sort | uniq -c
+              for kind in gpl dual mixed exception missing; do
+                n=$(awk -F"\t" -v k="$kind" '$1==k' "$tsv" | wc -l)
+                [ "$n" = 0 ] && continue
+                echo
+                echo "== $kind ($n), by top directory"
+                awk -F"\t" -v k="$kind" '$1==k {print $2}' "$tsv" | sed -E 's#^.*/contrib/[^/]+/([^/]+)/.*#contrib/\1#; s#^/work/vlc/([^/]+/[^/]+)/.*#vlc/\1#' \
+                  | sort | uniq -c | sort -rn
+                echo "-- first 20 paths"
+                awk -F"\t" -v k="$kind" '$1==k {print $2}' "$tsv" | head -20
+              done
+            } > "$summary"
+          else
+            echo "no $tsv (the build did not reach the GPL source check)" > "$summary"
+          fi
+          cat "$summary"
+          { echo "### GPL source check ${{ matrix.abi_dir }} (license t, reported only)"; echo '```'; head -60 "$summary"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload shared libraries
         uses: actions/upload-artifact@v4
@@ -184,7 +228,10 @@ jobs:
 
       - name: Package the AAR
         run: |
-          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+          abis="arm64-v8a armeabi-v7a x86 x86_64"
+          # a single-ABI run packs only that ABI (test AAR)
+          [ "$ABI_SELECTION" != all ] && abis=$ABI_SELECTION && export PIECEPLAY_AAR_ABIS=$ABI_SELECTION
+          for abi in $abis; do
             mkdir -p libvlc/jni/libs/$abi
             cp dl/libs-$abi/*.so libvlc/jni/libs/$abi/
           done
@@ -199,12 +246,15 @@ jobs:
         shell: bash
 
       - name: Download and verify the reference release
+        # A test profile or a partial ABI set cannot match a release; skip the comparison.
+        if: env.LICENSE_PROFILE == 'a' && env.ABI_SELECTION == 'all'
         run: |
           mkdir ref
           gh release download "$REFERENCE_TAG" -R "$GITHUB_REPOSITORY" -D ref -p '*.aar' -p SHA256SUMS
           (cd ref && grep '\.aar$' SHA256SUMS | sha256sum -c -)
 
       - name: Compare with the reference release
+        if: env.LICENSE_PROFILE == 'a' && env.ABI_SELECTION == 'all'
         run: |
           flag=
           [ "${{ inputs.require_identical_native }}" = true ] && flag=--require-identical-native
