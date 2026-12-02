@@ -1,0 +1,66 @@
+From 1d5fd3ff17584ff70021b5e0388e2ebd3d12f597 Mon Sep 17 00:00:00 2001
+Message-Id: <1d5fd3ff17584ff70021b5e0388e2ebd3d12f597.1796232296.git.build@localhost>
+From: PiecePlay LibVLC build <build@localhost>
+Date: Sat, 4 Jul 2026 16:12:55 +0000
+Subject: [PATCH] chromecast: do not log the stream URL and the message
+ payloads
+
+PiecePlay. The cast messages carry the stream URL (contentId) and the media
+title. Log the namespace only in sendMessage/processMessage (debug builds,
+#ifndef NDEBUG), the namespace instead of the payload when a send fails, and
+drop the stream URL debug line.
+Message-Id: <1d5fd3ff17584ff70021b5e0388e2ebd3d12f597.1796232296.git.build@localhost>
+---
+ modules/stream_out/chromecast/chromecast_communication.cpp | 7 ++++---
+ modules/stream_out/chromecast/chromecast_ctrl.cpp          | 3 ++-
+ 2 files changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/modules/stream_out/chromecast/chromecast_communication.cpp b/modules/stream_out/chromecast/chromecast_communication.cpp
+index ebb0d18ab9..d3146323f7 100644
+--- a/modules/stream_out/chromecast/chromecast_communication.cpp
++++ b/modules/stream_out/chromecast/chromecast_communication.cpp
+@@ -347,7 +347,7 @@ std::string ChromecastCommunication::GetMedia( const std::string& mime,
+     std::stringstream chromecast_url;
+     chromecast_url << "http://" << m_serverIp << ":" << m_serverPort << m_serverPath;
+ 
+-    msg_Dbg( m_module, "s_chromecast_url: %s", chromecast_url.str().c_str());
++    /* PiecePlay: the stream URL is not logged */
+ 
+     /* PiecePlay: BUFFERED with the input length, so that the receiver shows
+      * the position bar and the times (LIVE hides them). The length comes from
+@@ -453,7 +453,8 @@ int ChromecastCommunication::sendMessage( const castchannel::CastMessage &msg )
+         return VLC_ENOMEM;
+ 
+ #ifndef NDEBUG
+-    msg_Dbg( m_module, "sendMessage: %s->%s %s", msg.namespace_().c_str(), msg.destination_id().c_str(), msg.payload_utf8().c_str());
++    /* PiecePlay: namespace only; the payload holds the stream URL and the title */
++    msg_Dbg( m_module, "sendMessage: %s", msg.namespace_().c_str() );
+ #endif
+ 
+     SetDWBE(p_data, i_size);
+@@ -464,7 +465,7 @@ int ChromecastCommunication::sendMessage( const castchannel::CastMessage &msg )
+     if (i_ret == PACKET_HEADER_LEN + i_size)
+         return VLC_SUCCESS;
+ 
+-    msg_Warn( m_module, "failed to send message %s (%s)", msg.payload_utf8().c_str(), strerror( errno ) );
++    msg_Warn( m_module, "failed to send message %s (%s)", msg.namespace_().c_str(), strerror( errno ) );
+ 
+     return VLC_EGENERIC;
+ }
+diff --git a/modules/stream_out/chromecast/chromecast_ctrl.cpp b/modules/stream_out/chromecast/chromecast_ctrl.cpp
+index 260cab98c3..39d80c0399 100644
+--- a/modules/stream_out/chromecast/chromecast_ctrl.cpp
++++ b/modules/stream_out/chromecast/chromecast_ctrl.cpp
+@@ -587,7 +587,8 @@ bool intf_sys_t::processMessage(const castchannel::CastMessage &msg)
+     const std::string & namespace_ = msg.namespace_();
+ 
+ #ifndef NDEBUG
+-    msg_Dbg( m_module, "processMessage: %s->%s %s", namespace_.c_str(), msg.destination_id().c_str(), msg.payload_utf8().c_str());
++    /* PiecePlay: namespace only; the payload holds the stream URL and the title */
++    msg_Dbg( m_module, "processMessage: %s", namespace_.c_str() );
+ #endif
+ 
+     bool ret = true;
+-- 
+2.56.1.windows.1
+
