@@ -1,0 +1,95 @@
+From 860cea06ad0b7c006d8df8bcd58cc8cc7675bb99 Mon Sep 17 00:00:00 2001
+Message-Id: <860cea06ad0b7c006d8df8bcd58cc8cc7675bb99.1796235406.git.build@localhost>
+From: PiecePlay LibVLC build <build@localhost>
+Date: Sat, 4 Jul 2026 16:12:55 +0000
+Subject: [PATCH] chromecast: retry the receiver launch once when it is
+ cancelled
+
+PiecePlay. Some receivers answer the first LAUNCH with LAUNCH_ERROR reason
+CANCELLED a few seconds after the user allowed the cast, and accept the next
+LAUNCH. Send the LAUNCH again once, after one second; on any other reason, or
+when the retry fails too, the renderer is Dead as before. The retry is
+allowed again after a launch succeeds.
+Message-Id: <860cea06ad0b7c006d8df8bcd58cc8cc7675bb99.1796235406.git.build@localhost>
+---
+ modules/stream_out/chromecast/chromecast.h    |  3 ++
+ .../stream_out/chromecast/chromecast_ctrl.cpp | 35 ++++++++++++++++---
+ 2 files changed, 33 insertions(+), 5 deletions(-)
+
+diff --git a/modules/stream_out/chromecast/chromecast.h b/modules/stream_out/chromecast/chromecast.h
+index 83aa71cf6b..fa7cad90c4 100644
+--- a/modules/stream_out/chromecast/chromecast.h
++++ b/modules/stream_out/chromecast/chromecast.h
+@@ -318,6 +318,9 @@ private:
+     float m_volume;
+     bool  m_muted;
+     bool  m_volume_set;
++
++    /* PiecePlay: one LAUNCH retry after a CANCELLED launch */
++    bool  m_launch_retried;
+ };
+ 
+ #endif /* VLC_CHROMECAST_H */
+diff --git a/modules/stream_out/chromecast/chromecast_ctrl.cpp b/modules/stream_out/chromecast/chromecast_ctrl.cpp
+index 39d80c0399..76002bb5bf 100644
+--- a/modules/stream_out/chromecast/chromecast_ctrl.cpp
++++ b/modules/stream_out/chromecast/chromecast_ctrl.cpp
+@@ -155,6 +155,7 @@ intf_sys_t::intf_sys_t(vlc_object_t * const p_this, int port, std::string device
+     m_volume = 1.f;
+     m_muted = false;
+     m_volume_set = false;
++    m_launch_retried = false;
+ 
+     assert( var_Type( m_module->obj.parent->obj.parent, CC_SHARED_VAR_NAME) == 0 );
+     if (var_Create( m_module->obj.parent->obj.parent, CC_SHARED_VAR_NAME, VLC_VAR_ADDRESS ) == VLC_SUCCESS )
+@@ -780,6 +781,7 @@ bool intf_sys_t::processReceiverMessage( const castchannel::CastMessage& msg )
+             if ( p_app != NULL )
+             {
+                 msg_Dbg( m_module, "Media receiver application has been started." );
++                m_launch_retried = false; /* PiecePlay: a later launch may retry again */
+                 m_appTransportId = (const char*)(*p_app)["transportId"];
+                 m_communication->msgConnect( m_appTransportId );
+                 setState( Ready );
+@@ -820,11 +822,34 @@ bool intf_sys_t::processReceiverMessage( const castchannel::CastMessage& msg )
+         json_value reason = (*p_data)["reason"];
+         msg_Err( m_module, "Failed to start the MediaPlayer: %s",
+                 (const char *)reason);
+-        vlc_mutex_locker locker(&m_lock);
+-        m_appTransportId = "";
+-        m_mediaSessionId = 0;
+-        setState( Dead );
+-        ret = false;
++        /* PiecePlay: some receivers cancel the first launch right after the
++         * user allowed the cast (reason CANCELLED, seen a few seconds after
++         * USER_ALLOWED) and accept the next one. Retry once, after a short
++         * pause that lets the receiver settle; any other reason, or a second
++         * failure, is fatal as before. */
++        bool b_retry;
++        {
++            vlc_mutex_locker locker(&m_lock);
++            b_retry = !m_launch_retried && m_state == Launching
++                   && strcmp( (const char *)reason, "CANCELLED" ) == 0;
++            if( b_retry )
++                m_launch_retried = true;
++            else
++            {
++                m_appTransportId = "";
++                m_mediaSessionId = 0;
++                setState( Dead );
++                ret = false;
++            }
++        }
++        if( b_retry )
++        {
++            msg_Warn( m_module, "Launch cancelled by the receiver, retrying once" );
++            vlc_msleep_i11e( CLOCK_FREQ );
++            vlc_mutex_locker locker(&m_lock);
++            if( m_state == Launching && m_communication )
++                m_communication->msgReceiverLaunchApp();
++        }
+     }
+     else
+     {
+-- 
+2.56.1.windows.1
+

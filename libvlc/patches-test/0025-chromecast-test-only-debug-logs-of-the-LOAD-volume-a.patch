@@ -1,9 +1,9 @@
-From dcf75e2ffd2723322e6cd8a723cac55b75904fce Mon Sep 17 00:00:00 2001
-Message-Id: <dcf75e2ffd2723322e6cd8a723cac55b75904fce.1796230784.git.build@localhost>
+From e843317d728708a97a3aa909e3cba029b13ab1cd Mon Sep 17 00:00:00 2001
+Message-Id: <e843317d728708a97a3aa909e3cba029b13ab1cd.1796235427.git.build@localhost>
 From: PiecePlay LibVLC build <build@localhost>
 Date: Sat, 4 Jul 2026 16:12:55 +0000
-Subject: [PATCH] chromecast: test-only debug logs of the LOAD, volume
- and status messages
+Subject: [PATCH] chromecast: test-only debug logs of the LOAD, volume and
+ status messages
 
 PiecePlay test build only; drop this patch for a release.
 
@@ -12,16 +12,17 @@ contentId URL, title or device name:
 - sent: LOAD (streamType, duration in ms or -1, whether metadata is set),
   SET_VOLUME (level, muted), PLAY, PAUSE. VLC 3 sends no SEEK: a seek
   restarts the stream from the new position.
-- received: MEDIA_STATUS (playerState, currentTime, media.duration) and
-  RECEIVER_STATUS (volume.level, muted), -1 when a field is absent.
-Message-Id: <dcf75e2ffd2723322e6cd8a723cac55b75904fce.1796230784.git.build@localhost>
+- received: MEDIA_STATUS (playerState, idleReason, currentTime,
+  media.duration), RECEIVER_STATUS (volume.level, muted), -1 when a field is
+  absent, and LAUNCH_ERROR (reason, whether the launch is retried).
+Message-Id: <e843317d728708a97a3aa909e3cba029b13ab1cd.1796235427.git.build@localhost>
 ---
- .../chromecast/chromecast_communication.cpp    |  8 ++++++++
- .../stream_out/chromecast/chromecast_ctrl.cpp  | 18 ++++++++++++++++++
- 2 files changed, 26 insertions(+)
+ .../chromecast/chromecast_communication.cpp   |  8 +++++++
+ .../stream_out/chromecast/chromecast_ctrl.cpp | 22 +++++++++++++++++++
+ 2 files changed, 30 insertions(+)
 
 diff --git a/modules/stream_out/chromecast/chromecast_communication.cpp b/modules/stream_out/chromecast/chromecast_communication.cpp
-index ebb0d18ab9..7b649fb456 100644
+index d3146323f7..04af401ba4 100644
 --- a/modules/stream_out/chromecast/chromecast_communication.cpp
 +++ b/modules/stream_out/chromecast/chromecast_communication.cpp
 @@ -363,6 +363,10 @@ std::string ChromecastCommunication::GetMedia( const std::string& mime,
@@ -61,10 +62,10 @@ index ebb0d18ab9..7b649fb456 100644
         <<  "\"volume\":{\"level\":" << f_volume << ",\"muted\":" << ( b_mute ? "true" : "false" ) << "},"
         <<  "\"mediaSessionId\":" << mediaSessionId << ","
 diff --git a/modules/stream_out/chromecast/chromecast_ctrl.cpp b/modules/stream_out/chromecast/chromecast_ctrl.cpp
-index 260cab98c3..3d22c61b45 100644
+index 76002bb5bf..bd7fc5d92d 100644
 --- a/modules/stream_out/chromecast/chromecast_ctrl.cpp
 +++ b/modules/stream_out/chromecast/chromecast_ctrl.cpp
-@@ -740,6 +740,14 @@ bool intf_sys_t::processReceiverMessage( const castchannel::CastMessage& msg )
+@@ -742,6 +742,14 @@ bool intf_sys_t::processReceiverMessage( const castchannel::CastMessage& msg )
      bool ret = true;
      if (type == "RECEIVER_STATUS")
      {
@@ -79,7 +80,17 @@ index 260cab98c3..3d22c61b45 100644
          json_value applications = (*p_data)["status"]["applications"];
          const json_value *p_app = NULL;
  
-@@ -862,6 +870,16 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
+@@ -832,6 +840,9 @@ bool intf_sys_t::processReceiverMessage( const castchannel::CastMessage& msg )
+             vlc_mutex_locker locker(&m_lock);
+             b_retry = !m_launch_retried && m_state == Launching
+                    && strcmp( (const char *)reason, "CANCELLED" ) == 0;
++            /* PiecePlay test log: reason (a receiver status word) and the retry decision */
++            msg_Dbg( m_module, "pieceplay-cc: recv LAUNCH_ERROR reason=%s retry=%d",
++                     (const char *)reason, b_retry ? 1 : 0 );
+             if( b_retry )
+                 m_launch_retried = true;
+             else
+@@ -888,6 +899,17 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
                  status[0]["playerState"].operator const char *(),
                  sessionId );
  
@@ -87,8 +98,9 @@ index 260cab98c3..3d22c61b45 100644
 +        {
 +            const json_value &cur = status[0]["currentTime"];
 +            const json_value &dur = status[0]["media"]["duration"];
-+            msg_Dbg( m_module, "pieceplay-cc: recv MEDIA_STATUS playerState=%s currentTime=%.3f duration=%.3f",
++            msg_Dbg( m_module, "pieceplay-cc: recv MEDIA_STATUS playerState=%s idleReason=%s currentTime=%.3f duration=%.3f",
 +                     newPlayerState.empty() ? "-" : newPlayerState.c_str(),
++                     idleReason.empty() ? "-" : idleReason.c_str(),
 +                     cur.type == json_none ? -1.0 : (double) cur,
 +                     dur.type == json_none ? -1.0 : (double) dur );
 +        }
