@@ -1,0 +1,48 @@
+From b93ecc37edd1405eb52a53dda56a3df441d0fdf4 Mon Sep 17 00:00:00 2001
+Message-Id: <b93ecc37edd1405eb52a53dda56a3df441d0fdf4.1796223837.git.build@localhost>
+From: PiecePlay LibVLC build <build@localhost>
+Date: Sat, 4 Jul 2026 16:12:55 +0000
+Subject: [PATCH] demux: mp4: do not preload a lone track
+
+On a stream that can seek but not fast-seek (both http access modules), the
+mp4 demuxer reads up to DEMUX_TRACK_MAX_PRELOAD (15 s) of one track before it
+moves the PCR. The preload only spares seeks between interleaved tracks. With
+a single track to read (a video without audio) there is nothing to interleave,
+and a stream still being downloaded stalled buffering at 0% on a range missing
+up to 15 s ahead although everything before it was there.
+
+Read such a stream like a fast-seekable one: DEMUX_INCREMENT at a time, the
+PCR moving after each. Files with two or more selected tracks are unchanged.
+---
+ modules/demux/mp4/mp4.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/modules/demux/mp4/mp4.c b/modules/demux/mp4/mp4.c
+index eaea902..cf8c723 100644
+--- a/modules/demux/mp4/mp4.c
++++ b/modules/demux/mp4/mp4.c
+@@ -1478,7 +1478,20 @@ static int DemuxMoov( demux_t *p_demux )
+             return VLC_DEMUXER_EOS;
+     }
+ 
+-    const unsigned i_max_preload = ( p_sys->b_fastseekable ) ? 0 : ( p_sys->b_seekable ) ? DEMUX_TRACK_MAX_PRELOAD : UINT_MAX;
++    /* Preloading only spares seeks between interleaved tracks. With a single
++     * track to read it keeps the PCR still for up to DEMUX_TRACK_MAX_PRELOAD of
++     * reads, so a stream still being downloaded stalls buffering at 0% on a
++     * missing range up to 15s ahead. Read it like a fast-seekable stream. */
++    unsigned i_reading = 0;
++    for( i_track = 0; i_track < p_sys->i_tracks; i_track++ )
++    {
++        const mp4_track_t *tk = &p_sys->track[i_track];
++        if( tk->b_ok && !tk->b_chapters_source && tk->b_selected &&
++            tk->i_sample < tk->i_sample_count )
++            i_reading++;
++    }
++    const unsigned i_max_preload = ( p_sys->b_fastseekable || ( p_sys->b_seekable && i_reading < 2 ) ) ? 0 :
++                                   ( p_sys->b_seekable ) ? DEMUX_TRACK_MAX_PRELOAD : UINT_MAX;
+     int i_status;
+     /* demux up to increment amount of data on every track, or just set pcr if empty data */
+     for( ;; )
+-- 
+2.43.0
+
