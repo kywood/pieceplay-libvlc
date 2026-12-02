@@ -1,0 +1,232 @@
+From bc94a0d286269934799d9fd27217c07e9122fc26 Mon Sep 17 00:00:00 2001
+Message-Id: <bc94a0d286269934799d9fd27217c07e9122fc26.1796230784.git.build@localhost>
+From: PiecePlay LibVLC build <build@localhost>
+Date: Sat, 4 Jul 2026 16:12:55 +0000
+Subject: [PATCH] chromecast: send BUFFERED with the duration, forward
+ the player volume
+
+PiecePlay (test build only).
+
+LOAD: the stream type was always LIVE and no duration was sent, so the
+Default Media Receiver hides the position bar and the times. Send BUFFERED,
+and the input length (seconds) as "duration" when the demux knows it. The
+demux filter hands the length to the renderer as a vlc_meta_t extra
+(CC_META_EXTRA_DURATION_MS) together with the meta it already passes.
+
+Volume: msgPlayerSetVolume() was never called, and libvlc_audio_set_volume()
+only reaches the idle audio output while the sout renders. The audio output
+reports the volume and mute to the media player variables "volume" and
+"mute"; the renderer now follows them (var callbacks on the closest ancestor
+that has "volume") and sends SET_VOLUME (level clamped to 0..1, muted) to the
+current media session, and once more when a new media session starts.
+Message-Id: <bc94a0d286269934799d9fd27217c07e9122fc26.1796230784.git.build@localhost>
+---
+ modules/stream_out/chromecast/chromecast.h    | 11 ++++
+ .../stream_out/chromecast/chromecast_common.h |  4 ++
+ .../chromecast/chromecast_communication.cpp   | 12 ++++-
+ .../stream_out/chromecast/chromecast_ctrl.cpp | 54 +++++++++++++++++++
+ .../chromecast/chromecast_demux.cpp           | 17 ++++++
+ 5 files changed, 97 insertions(+), 1 deletion(-)
+
+diff --git a/modules/stream_out/chromecast/chromecast.h b/modules/stream_out/chromecast/chromecast.h
+index 031055476a..83aa71cf6b 100644
+--- a/modules/stream_out/chromecast/chromecast.h
++++ b/modules/stream_out/chromecast/chromecast.h
+@@ -239,6 +239,11 @@ private:
+ 
+     static void set_meta(void*, vlc_meta_t *p_meta);
+ 
++    /* PiecePlay: the player volume and mute go to the receiver (SET_VOLUME) */
++    static int player_volume_changed(vlc_object_t *, const char *, vlc_value_t,
++                                     vlc_value_t, void *);
++    void sendVolume();
++
+     void prepareHttpArtwork();
+ 
+     static vlc_tick_t   timeCCToVLC(double);
+@@ -307,6 +312,12 @@ private:
+ 
+     /* Heartbeat */
+     uint8_t m_pingRetriesLeft;
++
++    /* PiecePlay: player volume forwarded with SET_VOLUME */
++    vlc_object_t *m_player;
++    float m_volume;
++    bool  m_muted;
++    bool  m_volume_set;
+ };
+ 
+ #endif /* VLC_CHROMECAST_H */
+diff --git a/modules/stream_out/chromecast/chromecast_common.h b/modules/stream_out/chromecast/chromecast_common.h
+index 35abdd00a4..24e540c969 100644
+--- a/modules/stream_out/chromecast/chromecast_common.h
++++ b/modules/stream_out/chromecast/chromecast_common.h
+@@ -33,6 +33,10 @@ extern "C" {
+ 
+ #define CC_SHARED_VAR_NAME "cc_sout"
+ 
++/* PiecePlay: input length in milliseconds, passed from the demux filter to the LOAD
++ * message as a vlc_meta_t extra */
++#define CC_META_EXTRA_DURATION_MS "pieceplay-cc-duration-ms"
++
+ #define CC_PACE_ERR        (-2)
+ #define CC_PACE_ERR_RETRY  (-1)
+ #define CC_PACE_OK          (0)
+diff --git a/modules/stream_out/chromecast/chromecast_communication.cpp b/modules/stream_out/chromecast/chromecast_communication.cpp
+index 477b3fde11..ebb0d18ab9 100644
+--- a/modules/stream_out/chromecast/chromecast_communication.cpp
++++ b/modules/stream_out/chromecast/chromecast_communication.cpp
+@@ -349,10 +349,20 @@ std::string ChromecastCommunication::GetMedia( const std::string& mime,
+ 
+     msg_Dbg( m_module, "s_chromecast_url: %s", chromecast_url.str().c_str());
+ 
++    /* PiecePlay: BUFFERED with the input length, so that the receiver shows
++     * the position bar and the times (LIVE hides them). The length comes from
++     * the demux filter (CC_META_EXTRA_DURATION_MS); no duration when unknown. */
+     ss << "\"contentId\":\"" << chromecast_url.str() << "\""
+-       << ",\"streamType\":\"LIVE\""
++       << ",\"streamType\":\"BUFFERED\""
+        << ",\"contentType\":\"" << mime << "\"";
+ 
++    const char *psz_duration_ms = p_meta ?
++        vlc_meta_GetExtra( p_meta, CC_META_EXTRA_DURATION_MS ) : NULL;
++    long long duration_ms = psz_duration_ms ? strtoll( psz_duration_ms, NULL, 10 ) : 0;
++    if( duration_ms > 0 )
++        ss << ",\"duration\":" << duration_ms / 1000 << "."
++           << std::setfill('0') << std::setw(3) << duration_ms % 1000;
++
+     return ss.str();
+ }
+ 
+diff --git a/modules/stream_out/chromecast/chromecast_ctrl.cpp b/modules/stream_out/chromecast/chromecast_ctrl.cpp
+index 0180000797..260cab98c3 100644
+--- a/modules/stream_out/chromecast/chromecast_ctrl.cpp
++++ b/modules/stream_out/chromecast/chromecast_ctrl.cpp
+@@ -150,6 +150,12 @@ intf_sys_t::intf_sys_t(vlc_object_t * const p_this, int port, std::string device
+     m_common.pf_set_pause_state  = set_pause_state;
+     m_common.pf_set_meta         = set_meta;
+ 
++    /* PiecePlay: volume state, before the thread can read it (sendVolume) */
++    m_player = NULL;
++    m_volume = 1.f;
++    m_muted = false;
++    m_volume_set = false;
++
+     assert( var_Type( m_module->obj.parent->obj.parent, CC_SHARED_VAR_NAME) == 0 );
+     if (var_Create( m_module->obj.parent->obj.parent, CC_SHARED_VAR_NAME, VLC_VAR_ADDRESS ) == VLC_SUCCESS )
+         var_SetAddress( m_module->obj.parent->obj.parent, CC_SHARED_VAR_NAME, &m_common );
+@@ -164,10 +170,28 @@ intf_sys_t::intf_sys_t(vlc_object_t * const p_this, int port, std::string device
+         var_SetAddress( m_module->obj.parent->obj.parent, CC_SHARED_VAR_NAME, NULL );
+         throw std::runtime_error( "error creating cc thread" );
+     }
++
++    /* PiecePlay: follow the media player "volume"/"mute" variables (set by
++     * libvlc_audio_set_volume() through the idle audio output) and forward
++     * them to the receiver. The sout instance is a child of the media player. */
++    m_player = m_module->obj.parent;
++    while( m_player != NULL && var_Type( m_player, "volume" ) == 0 )
++        m_player = m_player->obj.parent;
++    if( m_player != NULL )
++    {
++        var_AddCallback( m_player, "volume", player_volume_changed, this );
++        var_AddCallback( m_player, "mute", player_volume_changed, this );
++    }
+ }
+ 
+ intf_sys_t::~intf_sys_t()
+ {
++    if( m_player != NULL )
++    {
++        var_DelCallback( m_player, "volume", player_volume_changed, this );
++        var_DelCallback( m_player, "mute", player_volume_changed, this );
++    }
++
+     var_Destroy( m_module->obj.parent->obj.parent, CC_SHARED_VAR_NAME );
+ 
+     vlc_mutex_lock(&m_lock);
+@@ -888,6 +912,8 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
+             {
+                 m_mediaSessionId = sessionId;
+                 msg_Dbg( m_module, "New mediaSessionId: %" PRId64, m_mediaSessionId );
++                /* PiecePlay: a volume set before the session started */
++                sendVolume();
+             }
+ 
+             if (m_request_stop)
+@@ -1162,6 +1188,34 @@ bool intf_sys_t::isFinishedPlaying()
+     return m_cc_eof || isStateError() || m_state == Stopped;
+ }
+ 
++int intf_sys_t::player_volume_changed( vlc_object_t *, const char *psz_var,
++                                       vlc_value_t, vlc_value_t val, void *data )
++{
++    intf_sys_t *p_this = static_cast<intf_sys_t *>(data);
++    vlc_mutex_locker locker( &p_this->m_lock );
++
++    if( strcmp( psz_var, "mute" ) == 0 )
++        p_this->m_muted = val.b_bool;
++    else if( val.f_float >= 0.f ) /* -1 when the audio output goes away */
++        p_this->m_volume = val.f_float > 1.f ? 1.f : val.f_float; /* SET_VOLUME is 0..1 */
++    else
++        return VLC_SUCCESS;
++
++    p_this->m_volume_set = true;
++    p_this->sendVolume();
++    return VLC_SUCCESS;
++}
++
++/* Must be called with m_lock held. The reply is not awaited (m_last_request_id
++ * is left alone), like any status update. */
++void intf_sys_t::sendVolume()
++{
++    if( !m_volume_set || m_mediaSessionId == 0 || !m_communication )
++        return;
++    m_communication->msgPlayerSetVolume( m_appTransportId, m_mediaSessionId,
++                                         m_volume, m_muted );
++}
++
+ void intf_sys_t::setMeta(vlc_meta_t *p_meta)
+ {
+     vlc_mutex_locker locker(&m_lock);
+diff --git a/modules/stream_out/chromecast/chromecast_demux.cpp b/modules/stream_out/chromecast/chromecast_demux.cpp
+index 724ad17bf1..e75f654408 100644
+--- a/modules/stream_out/chromecast/chromecast_demux.cpp
++++ b/modules/stream_out/chromecast/chromecast_demux.cpp
+@@ -80,10 +80,14 @@ struct demux_cc
+                         free( psz_meta );
+                     }
+                 }
++                addLength( p_meta );
+                 p_renderer->pf_set_meta( p_renderer->p_opaque, p_meta );
+             }
+             else if (demux_Control( p_demux->p_next, DEMUX_GET_META, p_meta) == VLC_SUCCESS)
++            {
++                addLength( p_meta );
+                 p_renderer->pf_set_meta( p_renderer->p_opaque, p_meta );
++            }
+             else
+                 vlc_meta_Delete( p_meta );
+         }
+@@ -139,6 +143,19 @@ struct demux_cc
+         resetTimes();
+     }
+ 
++    /* PiecePlay: hand the input length to the renderer for the LOAD "duration" */
++    void addLength( vlc_meta_t *p_meta )
++    {
++        int64_t length;
++        if( demux_Control( p_demux->p_next, DEMUX_GET_LENGTH, &length ) == VLC_SUCCESS
++         && length > 0 )
++        {
++            char psz_ms[24];
++            snprintf( psz_ms, sizeof(psz_ms), "%" PRId64, length / 1000 );
++            vlc_meta_AddExtra( p_meta, CC_META_EXTRA_DURATION_MS, psz_ms );
++        }
++    }
++
+     void deinit()
+     {
+         assert(p_renderer);
+-- 
+2.56.1.windows.1
+

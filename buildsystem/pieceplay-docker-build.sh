@@ -36,6 +36,7 @@ docker run --rm \
     --hostname pieceplay-build \
     -e HOME=/tmp \
     -e SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
+    -e PIECEPLAY_TEST_PATCHES="${PIECEPLAY_TEST_PATCHES:-}" \
     -e GIT_COMMITTER_DATE="@$SOURCE_DATE_EPOCH +0000" \
     -e GIT_AUTHOR_NAME="PiecePlay LibVLC build" \
     -e GIT_AUTHOR_EMAIL="build@localhost" \

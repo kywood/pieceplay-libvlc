@@ -33,6 +33,10 @@ on:
         type: choice
         options: [a, t]
         default: a
+      test_patches:
+        description: Also apply libvlc/patches-test (debug logs, test builds only; never for a release)
+        type: boolean
+        default: false
       abis:
         description: ABIs to build (all = the four of a release; a single ABI skips the release comparison)
         type: choice
@@ -63,6 +67,8 @@ env:
   # Pull requests have no inputs and use the release defaults.
   LICENSE_PROFILE: ${{ inputs.license || 'a' }}
   ABI_SELECTION: ${{ inputs.abis || 'all' }}
+  # "1" only when a manual run asks for the test-only VLC patches (get-vlc.sh)
+  PIECEPLAY_TEST_PATCHES: ${{ inputs.test_patches && '1' || '' }}
 
 jobs:
   build:
