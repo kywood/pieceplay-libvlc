@@ -13,9 +13,8 @@
 # that the build downloaded (the sources of the bundled libraries).
 #
 # Manual runs can pick the license profile and the ABIs. The defaults (a, all)
-# are the release build above. license t (test only, a + GnuTLS) reports the
-# GPL source check instead of failing and skips the release comparison, as does
-# a single-ABI run.
+# are the release build above. license t (a + GnuTLS) keeps a per-file report of the
+# GPL source check and skips the release comparison, as does a single-ABI run.
 name: Reproduce AAR
 
 on:
@@ -29,7 +28,7 @@ on:
         type: boolean
         default: false
       license:
-        description: "License profile for compile-libvlc.sh: a (release) or t (test only: a + GnuTLS, GPL source check reported only, no release comparison)"
+        description: "License profile for compile-libvlc.sh: a (release) or t (a + GnuTLS; per-file GPL source report, no release comparison)"
         type: choice
         options: [a, t]
         default: a
@@ -125,8 +124,8 @@ jobs:
           df -h /
 
       - name: Report the GPL source check and module list (license t)
-        # Test profile only: compile-libvlc.sh writes out/gpl-sources-<abi>.tsv instead of
-        # failing. Summarise it and keep the static module list next to the build log.
+        # license t: compile-libvlc.sh also writes out/gpl-sources-<abi>.tsv (same gate as a);
+        # summarise it and keep the static module list next to the build log.
         if: always() && env.LICENSE_PROFILE == 't'
         run: |
           cp vlc/build-android-*/ndk/libvlcjni-modules.c out/libvlcjni-modules-${{ matrix.abi_dir }}.c || true
@@ -134,9 +133,9 @@ jobs:
           summary=out/gpl-sources-summary-${{ matrix.abi_dir }}.txt
           if [ -f "$tsv" ]; then
             {
-              echo "GPL source check (reported only, --license t), ${{ matrix.abi_dir }}"
+              echo "GPL source check (--license t), ${{ matrix.abi_dir }}"
               cut -f1 "$tsv" | sort | uniq -c
-              for kind in gpl dual mixed exception missing; do
+              for kind in gpl dual mixed exception lgpl3-option missing; do
                 n=$(awk -F"\t" -v k="$kind" '$1==k' "$tsv" | wc -l)
                 [ "$n" = 0 ] && continue
                 echo
@@ -151,7 +150,7 @@ jobs:
             echo "no $tsv (the build did not reach the GPL source check)" > "$summary"
           fi
           cat "$summary"
-          { echo "### GPL source check ${{ matrix.abi_dir }} (license t, reported only)"; echo '```'; head -60 "$summary"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### GPL source check ${{ matrix.abi_dir }} (license t)"; echo '```'; head -60 "$summary"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload shared libraries
         uses: actions/upload-artifact@v4
