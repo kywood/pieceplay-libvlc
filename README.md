@@ -87,6 +87,19 @@ cp -r ../x86_64/libvlc/jni/libs/x86_64 ../arm/libvlc/jni/libs/armeabi-v7a ../x86
 - 재현 빌드: `pieceplay-docker-build.sh`가 `git am`의 커밋 시각(`GIT_COMMITTER_DATE`, `SOURCE_DATE_EPOCH`)을 VLC 기준 커밋 시각(2026-07-04T16:12:55Z)으로, 컨테이너 호스트 이름을 `pieceplay-build`로 고정한다. 그래서 같은 소스면 VLC 커밋 해시와 `.so`가 바이트 단위로 같다(같은 커밋을 이 저장소 개발 PC의 WSL과 GitHub Actions에서 따로 빌드해 `.so`의 SHA-256을 대조한다). AAR은 `res/values/values.xml`의 `build_libvlc_revision`(이 저장소의 커밋)만 달라질 수 있다. 예외: armeabi-v7a `libvlc.so`는 `.note.gnu.build-id`(20바이트)만 달라질 수 있다. 링크할 때 strip 전 바이너리로 계산하는 값이라 배포되는 코드·데이터와는 관계없고, 비교 스크립트는 이 경우를 "build ID only"로 따로 표시한다.
 - `3.7.5-lgpl.1`은 이 고정을 넣기 전에 빌드했다. 그래서 그 Release의 `libvlc.so`는 다시 빌드한 것과 바이트가 다르다(VLC 커밋 해시 문자열 차이). 구조·Java API·GPL 검사로 비교한다.
 
+### `--license t`(시험용, GnuTLS 포함)
+
+Chromecast 송출(`stream_out_chromecast`)은 TLS 클라이언트가 있어야 연결된다. `--license a`는 gnutls를 빼므로
+"TLS client plugin not available"로 실패한다. `t`는 `a`에 GnuTLS만 더한 시험용 프로필이다.
+
+- contrib: `a`에서 `--disable-gnuv3`만 빼서 gnutls·nettle·gmp가 빌드되게 하고, 같은 조건으로 켜지는 live555·srt는
+  명시적으로 끈다(aribb24는 기본 목록에서 꺼져 있고 asdcplib은 Android에서 빌드되지 않는다).
+- configure: `--enable-gnutls --enable-chromecast --disable-live555 --disable-srt`. GPL 모듈 끄기·블랙리스트·GPL
+  검사(contrib 라이브러리, `lib*_plugin.a`, `.so`, 링크된 소스)는 `a`와 같다.
+- nettle·gmp는 "LGPLv3 또는 GPLv2" 조건이다. 배포 전에 법률 확인이 필요하므로 이 프로필로 Release를 내지 않는다.
+- 빌드: `./buildsystem/pieceplay-docker-build.sh arm64 t`. AAR을 arm64만으로 만들 때는
+  `PIECEPLAY_AAR_ABIS=arm64-v8a ./buildsystem/pieceplay-docker-aar.sh`.
+
 ## 재현 빌드(GitHub Actions)
 
 `.github/workflows/reproduce.yml`이 위와 같은 스크립트와 이미지(digest 고정)로 4 ABI를 따로 빌드하고 AAR로 묶은 뒤 검사한다.
