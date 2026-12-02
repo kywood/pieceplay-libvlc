@@ -3,6 +3,9 @@ set -e
 
 LIBVLCJNI_SRC_DIR="$(cd "$(dirname "$0")"; pwd -P)/.."
 PATCHES_DIR=$LIBVLCJNI_SRC_DIR/libvlc/patches
+# PiecePlay: test-only VLC patches (debug logs). Applied after the others only when
+# PIECEPLAY_TEST_PATCHES=1; release builds never apply them.
+TEST_PATCHES_DIR=$LIBVLCJNI_SRC_DIR/libvlc/patches-test
 #############
 # FUNCTIONS #
 #############
@@ -96,7 +99,14 @@ if [ ! -d "vlc" ]; then
     git reset --hard ${VLC_TESTED_HASH} || fail "VLC sources: VLC_TESTED_HASH ${VLC_TESTED_HASH} not found"
     diagnostic "VLC sources: applying custom patches"
     # Keep Message-Id inside commits description to track them afterwards
+    diagnostic "VLC sources: applying patches: $(cd $PATCHES_DIR && echo *.patch)"
     git am --message-id $PATCHES_DIR/*.patch || fail "VLC sources: cannot apply custom patches"
+    if [ "$PIECEPLAY_TEST_PATCHES" = 1 ]; then
+        diagnostic "VLC sources: applying TEST-ONLY patches (PIECEPLAY_TEST_PATCHES=1): $(cd $TEST_PATCHES_DIR && echo *.patch)"
+        git am --message-id $TEST_PATCHES_DIR/*.patch || fail "VLC sources: cannot apply test patches"
+    else
+        diagnostic "VLC sources: test-only patches not applied (PIECEPLAY_TEST_PATCHES unset)"
+    fi
     cd ..
 else
     diagnostic "VLC source: found sources, leaving untouched"
