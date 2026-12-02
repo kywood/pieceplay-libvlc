@@ -27,6 +27,7 @@ while [ $# -gt 0 ]; do
             echo "   g: GPLv3 (default)"
             echo "   l: LGPLv3 + ad-clauses"
             echo "   a: LGPLv2 + ad-clauses"
+            echo "   t: a + GnuTLS (nettle/gmp: LGPLv3 or GPLv2) for the Chromecast TLS client"
             exit 1
             ;;
         a|-a)
@@ -275,13 +276,13 @@ Cflags:" > $1/$(echo $2|tr 'A-Z' 'a-z').pc
 }
 
 # PiecePlay LGPL build: fail the build when a GPL component is left over.
-# Only used with --license l|a (g is GPL on purpose).
+# Only used with --license l|a|t (g is GPL on purpose).
 AVLC_GPL_SCAN="$(cd "$(dirname "$0")"; pwd -P)/libvlc_gpl_scan.py"
 AVLC_GPL_SOURCES="$(cd "$(dirname "$0")"; pwd -P)/pieceplay-gpl-sources.py"
 
 avlc_gpl_gate_enabled()
 {
-    [ "$AVLC_CONTRIB_LICENSE" = "l" ] || [ "$AVLC_CONTRIB_LICENSE" = "a" ]
+    [ "$AVLC_CONTRIB_LICENSE" = "l" ] || [ "$AVLC_CONTRIB_LICENSE" = "a" ] || [ "$AVLC_CONTRIB_LICENSE" = "t" ]
 }
 
 avlc_gpl_scan()
@@ -304,6 +305,10 @@ avlc_gpl_check_contribs()
     if [ "$AVLC_CONTRIB_LICENSE" = "a" ]; then
         gpl_libs="$gpl_libs libgnutls.a libnettle.a libhogweed.a libgmp.a libliveMedia.a"
     fi
+    if [ "$AVLC_CONTRIB_LICENSE" = "t" ]; then
+        # GnuTLS, nettle and gmp are wanted here; the other (L)GPLv3 packages are not
+        gpl_libs="$gpl_libs libliveMedia.a libsrt.a"
+    fi
     found=""
     for lib in $gpl_libs; do
         [ -e "$1/lib/$lib" ] && found="$found $lib"
@@ -320,6 +325,14 @@ avlc_gpl_check_contribs()
 avlc_gpl_check_sources()
 {
     avlc_gpl_gate_enabled || return 0
+    if [ "$AVLC_CONTRIB_LICENSE" = "t" ]; then
+        # Test profile only: nettle/gmp/gnutls headers ("LGPLv3 or GPLv2") need a legal
+        # review, so the findings are reported (out/gpl-sources-<abi>.tsv) without failing.
+        mkdir -p "$LIBVLCJNI_SRC_DIR/out"
+        python3 -I "$AVLC_GPL_SOURCES" "$1" "$LIBVLCJNI_SRC_DIR/out/gpl-sources-${ANDROID_ABI}.tsv" \
+            || echo "GPL source check: findings reported only (--license t, test build): $1"
+        return 0
+    fi
     python3 -I "$AVLC_GPL_SOURCES" "$1" || { echo "GPL source check failed: $1"; exit 1; }
 }
 
@@ -615,6 +628,14 @@ case $AVLC_CONTRIB_LICENSE in
         VLC_CONTRIB_ARGS="$VLC_CONTRIB_ARGS --disable-gpl --disable-gnuv3 --enable-ad-clauses $AVLC_NO_GPL_CONTRIB_ARGS"
         # gnutls/nettle/gmp and live555 are (L)GPLv3 and are not built
         VLC_CONFIGURE_ARGS="$VLC_CONFIGURE_ARGS $AVLC_NO_GPL_CONFIGURE_ARGS --disable-gnutls --disable-live555"
+    ;;
+    t)
+        # a + GnuTLS: the Chromecast renderer (stream_out_chromecast) needs a TLS client.
+        # Keeping GNUV3 on lets the contrib rules build gnutls with nettle and gmp
+        # (LGPLv3 or GPLv2). Every other package gated on GNUV3 stays off: live555 and srt
+        # here, aribb24 in the base list, asdcplib is never built for Android.
+        VLC_CONTRIB_ARGS="$VLC_CONTRIB_ARGS --disable-gpl --enable-ad-clauses $AVLC_NO_GPL_CONTRIB_ARGS --disable-live555 --disable-srt"
+        VLC_CONFIGURE_ARGS="$VLC_CONFIGURE_ARGS $AVLC_NO_GPL_CONFIGURE_ARGS --enable-gnutls --enable-chromecast --disable-live555 --disable-srt"
     ;;
     g|*)
         # GPL v3

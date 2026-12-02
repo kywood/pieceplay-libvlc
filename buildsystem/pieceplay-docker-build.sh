@@ -4,7 +4,8 @@
 #
 # usage: buildsystem/pieceplay-docker-build.sh <arm64|arm|x86_64|x86> [license]
 #
-# license defaults to "a" (LGPLv2.1 + ad-clauses). The checkout is mounted at
+# license defaults to "a" (LGPLv2.1 + ad-clauses). "t" is "a" plus GnuTLS
+# (nettle/gmp) for the Chromecast TLS client. The checkout is mounted at
 # /work; VLC is cloned into ./vlc by get-vlc.sh and the shared libraries end
 # up in libvlc/jni/libs/<abi>/.
 set -e
