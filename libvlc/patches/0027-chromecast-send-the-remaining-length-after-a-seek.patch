@@ -1,0 +1,157 @@
+From d332257491f5f9129a916d88faacefc350fcf458 Mon Sep 17 00:00:00 2001
+Message-Id: <d332257491f5f9129a916d88faacefc350fcf458.1796232380.git.build@localhost>
+From: PiecePlay LibVLC build <build@localhost>
+Date: Sat, 4 Jul 2026 16:12:55 +0000
+Subject: [PATCH] chromecast: send the remaining length after a seek
+
+PiecePlay. A seek restarts the sout and sends a new LOAD for a stream whose
+timestamps start again at 0 (reset-ts), so the receiver showed 0:00 of the
+full length. Before that LOAD, the demux filter now sends the meta again with
+the length from the seek target (DEMUX_SET_TIME, DEMUX_SET_POSITION, and the
+seek back on DEMUX_SET_ES), so the receiver's bar ends with the media. The
+elapsed time on the receiver still counts from the seek point.
+Message-Id: <d332257491f5f9129a916d88faacefc350fcf458.1796232380.git.build@localhost>
+---
+ .../chromecast/chromecast_demux.cpp           | 95 +++++++++++--------
+ 1 file changed, 54 insertions(+), 41 deletions(-)
+
+diff --git a/modules/stream_out/chromecast/chromecast_demux.cpp b/modules/stream_out/chromecast/chromecast_demux.cpp
+index e75f654408..6c0b0f2078 100644
+--- a/modules/stream_out/chromecast/chromecast_demux.cpp
++++ b/modules/stream_out/chromecast/chromecast_demux.cpp
+@@ -53,44 +53,7 @@ struct demux_cc
+     {
+         resetDemuxEof();
+ 
+-        vlc_meta_t *p_meta = vlc_meta_New();
+-        if( likely(p_meta != NULL) )
+-        {
+-            input_item_t *p_item = p_demux->p_next->p_input ?
+-                                   input_GetItem( p_demux->p_next->p_input ) : NULL;
+-            if( p_item )
+-            {
+-                /* Favor Meta from the input item of the input_thread since
+-                 * it's pre-processed by the meta fetcher */
+-                for( int i = 0; i < VLC_META_TYPE_COUNT; ++i )
+-                {
+-                    char *psz_meta = input_item_GetMeta( p_item, (vlc_meta_type_t)i );
+-                    if( psz_meta )
+-                    {
+-                        vlc_meta_Set( p_meta, (vlc_meta_type_t)i, psz_meta );
+-                        free( psz_meta );
+-                    }
+-                }
+-                if( vlc_meta_Get( p_meta, vlc_meta_Title ) == NULL )
+-                {
+-                    char *psz_meta = input_item_GetName( p_item );
+-                    if( psz_meta )
+-                    {
+-                        vlc_meta_Set( p_meta, vlc_meta_Title, psz_meta );
+-                        free( psz_meta );
+-                    }
+-                }
+-                addLength( p_meta );
+-                p_renderer->pf_set_meta( p_renderer->p_opaque, p_meta );
+-            }
+-            else if (demux_Control( p_demux->p_next, DEMUX_GET_META, p_meta) == VLC_SUCCESS)
+-            {
+-                addLength( p_meta );
+-                p_renderer->pf_set_meta( p_renderer->p_opaque, p_meta );
+-            }
+-            else
+-                vlc_meta_Delete( p_meta );
+-        }
++        sendMeta( 0 );
+ 
+         if (demux_Control( p_demux->p_next, DEMUX_CAN_SEEK, &m_can_seek ) != VLC_SUCCESS)
+             m_can_seek = false;
+@@ -143,12 +106,57 @@ struct demux_cc
+         resetTimes();
+     }
+ 
+-    /* PiecePlay: hand the input length to the renderer for the LOAD "duration" */
+-    void addLength( vlc_meta_t *p_meta )
++    /* PiecePlay: (re)send the meta, with the length from i_start, for the next LOAD */
++    void sendMeta( int64_t i_start )
++    {
++        vlc_meta_t *p_meta = vlc_meta_New();
++        if( likely(p_meta != NULL) )
++        {
++            input_item_t *p_item = p_demux->p_next->p_input ?
++                                   input_GetItem( p_demux->p_next->p_input ) : NULL;
++            if( p_item )
++            {
++                /* Favor Meta from the input item of the input_thread since
++                 * it's pre-processed by the meta fetcher */
++                for( int i = 0; i < VLC_META_TYPE_COUNT; ++i )
++                {
++                    char *psz_meta = input_item_GetMeta( p_item, (vlc_meta_type_t)i );
++                    if( psz_meta )
++                    {
++                        vlc_meta_Set( p_meta, (vlc_meta_type_t)i, psz_meta );
++                        free( psz_meta );
++                    }
++                }
++                if( vlc_meta_Get( p_meta, vlc_meta_Title ) == NULL )
++                {
++                    char *psz_meta = input_item_GetName( p_item );
++                    if( psz_meta )
++                    {
++                        vlc_meta_Set( p_meta, vlc_meta_Title, psz_meta );
++                        free( psz_meta );
++                    }
++                }
++                addLength( p_meta, i_start );
++                p_renderer->pf_set_meta( p_renderer->p_opaque, p_meta );
++            }
++            else if (demux_Control( p_demux->p_next, DEMUX_GET_META, p_meta) == VLC_SUCCESS)
++            {
++                addLength( p_meta, i_start );
++                p_renderer->pf_set_meta( p_renderer->p_opaque, p_meta );
++            }
++            else
++                vlc_meta_Delete( p_meta );
++        }
++    }
++
++    /* PiecePlay: hand the input length to the renderer for the LOAD "duration".
++     * After a seek the new stream starts at i_start with timestamps reset to 0
++     * (reset-ts), so the receiver gets the remaining length. */
++    void addLength( vlc_meta_t *p_meta, int64_t i_start )
+     {
+         int64_t length;
+         if( demux_Control( p_demux->p_next, DEMUX_GET_LENGTH, &length ) == VLC_SUCCESS
+-         && length > 0 )
++         && ( length -= ( i_start > 0 ? i_start : 0 ) ) > 0 )
+         {
+             char psz_ms[24];
+             snprintf( psz_ms, sizeof(psz_ms), "%" PRId64, length / 1000 );
+@@ -368,6 +376,8 @@ struct demux_cc
+             int ret = demux_Control( p_demux->p_next, DEMUX_SET_POSITION, pos, false );
+             if( ret != VLC_SUCCESS )
+                 return ret;
++            if( m_length > 0 )
++                sendMeta( (int64_t)( pos * m_length ) );
+ 
+             resetTimes();
+             resetDemuxEof();
+@@ -380,6 +390,7 @@ struct demux_cc
+             int ret = demux_Control( p_demux->p_next, DEMUX_SET_TIME, time, false );
+             if( ret != VLC_SUCCESS )
+                 return ret;
++            sendMeta( time );
+ 
+             resetTimes();
+             resetDemuxEof();
+@@ -401,6 +412,8 @@ struct demux_cc
+              * flush sout streams, make sout del/add called right away and
+              * clear CC buffers. */
+             seekBack(m_last_time, m_last_pos);
++            if( m_last_time >= 0 )
++                sendMeta( m_last_time );
+             resetTimes();
+             resetDemuxEof();
+             break;
+-- 
+2.56.1.windows.1
+
