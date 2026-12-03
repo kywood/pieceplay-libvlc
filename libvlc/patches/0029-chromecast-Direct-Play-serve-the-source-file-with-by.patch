@@ -1,0 +1,1039 @@
+From 237cc1dd419308edbc44feca249431b5f7ad3d3c Mon Sep 17 00:00:00 2001
+Message-Id: <237cc1dd419308edbc44feca249431b5f7ad3d3c.1796298001.git.build@localhost>
+From: PiecePlay LibVLC build <build@localhost>
+Date: Sat, 4 Jul 2026 16:12:55 +0000
+Subject: [PATCH] chromecast: Direct Play: serve the source file with byte
+ ranges
+
+PiecePlay. The receiver hid its position bar and times even with BUFFERED and
+a duration (0024): it reads the length from the media, and the remuxed live
+matroska stream (no length, no size, no ranges) has none, so MEDIA_STATUS
+reports 0.
+
+When the app marks the media with the input option
+":pieceplay-cc-direct=<mime>" (an mp4 or mkv the receiver plays as it is),
+the demux filter asks the renderer for Direct Play: the source file (file://
+or http://, seekable, with a size and a length) is served as it is on a new
+httpd path, with HEAD, Range, 206, Content-Length and Content-Range, and the
+LOAD names it with its mime type and the start position (currentTime).
+Nothing is demuxed or remuxed meanwhile; the demux filter reports the
+receiver's time as the file's time, a seek is the receiver's SEEK
+(msgPlayerSeek, declared upstream but never defined), and the es_out
+buffering is ended (it gets no data). The sout drops what was queued and
+does not stop the receiver on flush or on its streams' end.
+
+When the receiver cannot play the file (LOAD_FAILED before it ever played),
+the demux filter goes back to the remux from the same position. "off" or no
+option keeps the remux path as before. The source URL is not logged.
+Message-Id: <237cc1dd419308edbc44feca249431b5f7ad3d3c.1796298001.git.build@localhost>
+---
+ modules/stream_out/chromecast/cast.cpp        |  12 +-
+ modules/stream_out/chromecast/chromecast.h    |  44 +-
+ .../stream_out/chromecast/chromecast_common.h |  15 +
+ .../chromecast/chromecast_communication.cpp   |  36 +-
+ .../stream_out/chromecast/chromecast_ctrl.cpp | 400 +++++++++++++++++-
+ .../chromecast/chromecast_demux.cpp           | 180 ++++++++
+ 6 files changed, 676 insertions(+), 11 deletions(-)
+
+diff --git a/modules/stream_out/chromecast/cast.cpp b/modules/stream_out/chromecast/cast.cpp
+index d694740..e67c09b 100644
+--- a/modules/stream_out/chromecast/cast.cpp
++++ b/modules/stream_out/chromecast/cast.cpp
+@@ -754,7 +754,9 @@ static void DelInternal(sout_stream_t *p_stream, sout_stream_id_sys_t *id,
+     if ( p_sys->out_streams.empty() )
+     {
+         p_sys->stopSoutChain(p_stream);
+-        p_sys->p_intf->requestPlayerStop();
++        /* PiecePlay: Direct Play has no out stream, and the receiver plays on */
++        if ( !p_sys->p_intf->isDirect() )
++            p_sys->p_intf->requestPlayerStop();
+         p_sys->access_out_live.clear();
+         p_sys->transcoding_state = TRANSCODING_NONE;
+     }
+@@ -1320,7 +1322,9 @@ static int Send(sout_stream_t *p_stream, sout_stream_id_sys_t *id,
+     sout_stream_sys_t *p_sys = p_stream->p_sys;
+     vlc_mutex_locker locker(&p_sys->lock);
+ 
+-    if( p_sys->isFlushing( p_stream ) || p_sys->cc_eof )
++    /* PiecePlay: Direct Play: the receiver reads the source file, nothing is
++     * remuxed (the demux filter does not demux; this drops what was queued) */
++    if( p_sys->isFlushing( p_stream ) || p_sys->cc_eof || p_sys->p_intf->isDirect() )
+     {
+         block_Release( p_buffer );
+         return VLC_SUCCESS;
+@@ -1345,6 +1349,10 @@ static void Flush( sout_stream_t *p_stream, sout_stream_id_sys_t *id )
+     sout_stream_sys_t *p_sys = p_stream->p_sys;
+     vlc_mutex_locker locker(&p_sys->lock);
+ 
++    /* PiecePlay: a Direct Play seek is the receiver's SEEK, not a new stream */
++    if ( p_sys->p_intf->isDirect() )
++        return;
++
+     sout_stream_id_sys_t *next_id = p_sys->GetSubId( p_stream, id, false );
+     if ( next_id == NULL )
+         return;
+diff --git a/modules/stream_out/chromecast/chromecast.h b/modules/stream_out/chromecast/chromecast.h
+index fa7cad9..b9c130c 100644
+--- a/modules/stream_out/chromecast/chromecast.h
++++ b/modules/stream_out/chromecast/chromecast.h
+@@ -38,6 +38,7 @@
+ #include <atomic>
+ #include <sstream>
+ #include <queue>
++#include <map>
+ 
+ #ifndef PROTOBUF_INLINE_NOT_IN_HEADERS
+ # define PROTOBUF_INLINE_NOT_IN_HEADERS 0
+@@ -119,8 +120,12 @@ public:
+     unsigned msgReceiverGetStatus();
+     unsigned msgReceiverClose(const std::string& destinationId);
+     unsigned msgAuth();
++    /* PiecePlay: path is the served path (empty: the remuxed stream), start the
++     * position to start from (Direct Play, negative: none) */
+     unsigned msgPlayerLoad( const std::string& destinationId,
+-                            const std::string& mime, const vlc_meta_t *p_meta );
++                            const std::string& mime, const vlc_meta_t *p_meta,
++                            const std::string& path = std::string(),
++                            vlc_tick_t start = -1 );
+     unsigned msgPlayerPlay( const std::string& destinationId, int64_t mediaSessionId );
+     unsigned msgPlayerStop( const std::string& destinationId, int64_t mediaSessionId );
+     unsigned msgPlayerPause( const std::string& destinationId, int64_t mediaSessionId );
+@@ -143,7 +148,8 @@ private:
+                      const std::string & destinationId = DEFAULT_CHOMECAST_RECEIVER,
+                      castchannel::CastMessage_PayloadType payloadType = castchannel::CastMessage_PayloadType_STRING);
+     int pushMediaPlayerMessage( const std::string& destinationId, const std::stringstream & payload );
+-    std::string GetMedia( const std::string& mime, const vlc_meta_t *p_meta );
++    std::string GetMedia( const std::string& mime, const vlc_meta_t *p_meta,
++                          const std::string& path );
+     unsigned getNextReceiverRequestId();
+     unsigned getNextRequestId();
+ 
+@@ -174,6 +180,13 @@ struct intf_sys_t
+     void setRetryOnFail(bool);
+     void setHasInput(const std::string mime_type = "");
+ 
++    /* PiecePlay: Direct Play (see chromecast_common.h) */
++    bool setDirect(const char *psz_uri, const char *psz_mime, vlc_tick_t start);
++    void requestSeek(vlc_tick_t time);
++    bool isDirect() const;
++    int  direct_http(httpd_client_t *cl, httpd_message_t *answer,
++                     const httpd_message_t *query);
++
+     void setOnInputEventCb(on_input_event_itf on_input_event, void *on_input_event_data);
+     void setDemuxEnabled(bool enabled, on_paused_changed_itf on_paused_changed,
+                          void *on_paused_changed_data);
+@@ -188,6 +201,7 @@ struct intf_sys_t
+     unsigned int getHttpStreamPort() const;
+     std::string getHttpStreamPath() const;
+     std::string getHttpArtRoot() const;
++    std::string getHttpDirectPath() const;
+ 
+     std::string getDeviceName() const { return m_device_name; };
+ 
+@@ -207,6 +221,8 @@ private:
+     bool isStateReady() const;
+     void tryLoad();
+     void doStop();
++    void loadLocked( const std::string &mime_type );
++    void closeDirectReaders();
+ 
+     void setMeta( vlc_meta_t *p_meta );
+ 
+@@ -239,6 +255,9 @@ private:
+ 
+     static void set_meta(void*, vlc_meta_t *p_meta);
+ 
++    static bool set_direct(void*, const char *, const char *, vlc_tick_t);
++    static void request_seek(void*, vlc_tick_t);
++
+     /* PiecePlay: the player volume and mute go to the receiver (SET_VOLUME) */
+     static int player_volume_changed(vlc_object_t *, const char *, vlc_value_t,
+                                      vlc_value_t, void *);
+@@ -321,6 +340,27 @@ private:
+ 
+     /* PiecePlay: one LAUNCH retry after a CANCELLED launch */
+     bool  m_launch_retried;
++
++    /* PiecePlay: Direct Play. m_direct, m_direct_start and m_direct_seek are under
++     * m_lock; the source and the readers are under m_direct_lock (the httpd thread
++     * reads the source without m_lock, as the httpd host lock is held then). */
++    bool          m_direct;
++    vlc_tick_t    m_direct_start;   /* where the LOAD starts */
++    vlc_tick_t    m_direct_seek;    /* a seek asked before the media session, or -1 */
++    httpd_url_t  *m_direct_url;
++    vlc_mutex_t   m_direct_lock;
++    std::string   m_direct_uri;
++    std::string   m_direct_mime;
++    uint64_t      m_direct_size;
++    unsigned      m_direct_gen;     /* bumped when the source changes */
++    struct direct_reader
++    {
++        stream_t *s;
++        uint64_t  pos;              /* next byte to send */
++        uint64_t  end;              /* last byte to send (inclusive) */
++        unsigned  gen;
++    };
++    std::map<httpd_client_t *, direct_reader> m_direct_readers;
+ };
+ 
+ #endif /* VLC_CHROMECAST_H */
+diff --git a/modules/stream_out/chromecast/chromecast_common.h b/modules/stream_out/chromecast/chromecast_common.h
+index 24e540c..4fb393f 100644
+--- a/modules/stream_out/chromecast/chromecast_common.h
++++ b/modules/stream_out/chromecast/chromecast_common.h
+@@ -37,6 +37,13 @@ extern "C" {
+  * message as a vlc_meta_t extra */
+ #define CC_META_EXTRA_DURATION_MS "pieceplay-cc-duration-ms"
+ 
++/* PiecePlay: Direct Play. The input item option ":pieceplay-cc-direct=<mime>" (the
++ * app adds it to the media when the receiver can play the file as it is) asks the
++ * renderer to serve the source file itself, with byte ranges, instead of a remuxed
++ * live stream, so that the receiver knows the length and can seek. Any other value
++ * than a mime type ("off") turns it off; the last option wins. */
++#define CC_DIRECT_OPTION "pieceplay-cc-direct"
++
+ #define CC_PACE_ERR        (-2)
+ #define CC_PACE_ERR_RETRY  (-1)
+ #define CC_PACE_OK          (0)
+@@ -74,6 +81,14 @@ typedef struct
+ 
+     void (*pf_set_meta)(void*, vlc_meta_t *p_meta);
+ 
++    /* PiecePlay: Direct Play. Serves psz_uri as it is and loads it on the receiver
++     * from start; false when it cannot (the remux path goes on). NULL turns it off. */
++    bool (*pf_set_direct)(void*, const char *psz_uri, const char *psz_mime,
++                          vlc_tick_t start);
++
++    /* PiecePlay: Direct Play seek: the receiver seeks in the file (SEEK) */
++    void (*pf_request_seek)(void*, vlc_tick_t time);
++
+ } chromecast_common;
+ 
+ # ifdef __cplusplus
+diff --git a/modules/stream_out/chromecast/chromecast_communication.cpp b/modules/stream_out/chromecast/chromecast_communication.cpp
+index d314632..78a1c50 100644
+--- a/modules/stream_out/chromecast/chromecast_communication.cpp
++++ b/modules/stream_out/chromecast/chromecast_communication.cpp
+@@ -284,7 +284,8 @@ static std::string meta_get_escaped(const vlc_meta_t *p_meta, vlc_meta_type_t ty
+ }
+ 
+ std::string ChromecastCommunication::GetMedia( const std::string& mime,
+-                                               const vlc_meta_t *p_meta )
++                                               const vlc_meta_t *p_meta,
++                                               const std::string& path )
+ {
+     std::stringstream ss;
+ 
+@@ -345,7 +346,9 @@ std::string ChromecastCommunication::GetMedia( const std::string& mime,
+     }
+ 
+     std::stringstream chromecast_url;
+-    chromecast_url << "http://" << m_serverIp << ":" << m_serverPort << m_serverPath;
++    /* PiecePlay: Direct Play serves the source file on its own path */
++    chromecast_url << "http://" << m_serverIp << ":" << m_serverPort
++                   << ( path.empty() ? m_serverPath : path );
+ 
+     /* PiecePlay: the stream URL is not logged */
+ 
+@@ -367,13 +370,18 @@ std::string ChromecastCommunication::GetMedia( const std::string& mime,
+ }
+ 
+ unsigned ChromecastCommunication::msgPlayerLoad( const std::string& destinationId,
+-                                             const std::string& mime, const vlc_meta_t *p_meta )
++                                             const std::string& mime, const vlc_meta_t *p_meta,
++                                             const std::string& path, vlc_tick_t start )
+ {
+     unsigned id = getNextRequestId();
+     std::stringstream ss;
+     ss << "{\"type\":\"LOAD\","
+-       <<  "\"media\":{" << GetMedia( mime, p_meta ) << "},"
+-       <<  "\"autoplay\":\"false\","
++       <<  "\"media\":{" << GetMedia( mime, p_meta, path ) << "},";
++    /* PiecePlay: Direct Play starts where the phone was (seconds.milliseconds) */
++    if( start >= 0 )
++        ss << "\"currentTime\":" << start / CLOCK_FREQ << "."
++           << std::setfill('0') << std::setw(3) << ( start % CLOCK_FREQ ) / 1000 << ",";
++    ss <<  "\"autoplay\":\"false\","
+        <<  "\"requestId\":" << id
+        << "}";
+ 
+@@ -422,6 +430,24 @@ unsigned ChromecastCommunication::msgPlayerPause( const std::string& destination
+     return pushMediaPlayerMessage( destinationId, ss ) == VLC_SUCCESS ? id : kInvalidId;
+ }
+ 
++/* PiecePlay: Direct Play seek (declared upstream, never defined). currentTime is
++ * in seconds, as timeVLCToCC() writes it. */
++unsigned ChromecastCommunication::msgPlayerSeek( const std::string& destinationId, int64_t mediaSessionId,
++                                                 const std::string& currentTime )
++{
++    assert(mediaSessionId != 0);
++    unsigned id = getNextRequestId();
++
++    std::stringstream ss;
++    ss << "{\"type\":\"SEEK\","
++       <<  "\"currentTime\":" << currentTime << ","
++       <<  "\"mediaSessionId\":" << mediaSessionId << ","
++       <<  "\"requestId\":" << id
++       << "}";
++
++    return pushMediaPlayerMessage( destinationId, ss ) == VLC_SUCCESS ? id : kInvalidId;
++}
++
+ unsigned ChromecastCommunication::msgPlayerSetVolume( const std::string& destinationId, int64_t mediaSessionId, float f_volume, bool b_mute )
+ {
+     assert(mediaSessionId != 0);
+diff --git a/modules/stream_out/chromecast/chromecast_ctrl.cpp b/modules/stream_out/chromecast/chromecast_ctrl.cpp
+index 76002bb..4c2df91 100644
+--- a/modules/stream_out/chromecast/chromecast_ctrl.cpp
++++ b/modules/stream_out/chromecast/chromecast_ctrl.cpp
+@@ -36,6 +36,7 @@
+ #include <cassert>
+ #include <cerrno>
+ #include <iomanip>
++#include <strings.h>
+ 
+ #include <vlc_fixups.h>
+ #include <vlc_stream.h>
+@@ -149,6 +150,8 @@ intf_sys_t::intf_sys_t(vlc_object_t * const p_this, int port, std::string device
+     m_common.pf_send_input_event = send_input_event;
+     m_common.pf_set_pause_state  = set_pause_state;
+     m_common.pf_set_meta         = set_meta;
++    m_common.pf_set_direct       = set_direct;
++    m_common.pf_request_seek     = request_seek;
+ 
+     /* PiecePlay: volume state, before the thread can read it (sendVolume) */
+     m_player = NULL;
+@@ -157,6 +160,15 @@ intf_sys_t::intf_sys_t(vlc_object_t * const p_this, int port, std::string device
+     m_volume_set = false;
+     m_launch_retried = false;
+ 
++    /* PiecePlay: Direct Play, off until the demux filter asks for it */
++    m_direct = false;
++    m_direct_start = 0;
++    m_direct_seek = -1;
++    m_direct_url = NULL;
++    m_direct_size = 0;
++    m_direct_gen = 0;
++    vlc_mutex_init( &m_direct_lock );
++
+     assert( var_Type( m_module->obj.parent->obj.parent, CC_SHARED_VAR_NAME) == 0 );
+     if (var_Create( m_module->obj.parent->obj.parent, CC_SHARED_VAR_NAME, VLC_VAR_ADDRESS ) == VLC_SUCCESS )
+         var_SetAddress( m_module->obj.parent->obj.parent, CC_SHARED_VAR_NAME, &m_common );
+@@ -236,6 +248,12 @@ intf_sys_t::~intf_sys_t()
+     if( m_httpd_file )
+         httpd_FileDelete( m_httpd_file );
+ 
++    /* PiecePlay: deleting the url waits for a callback in progress (host lock) */
++    if( m_direct_url )
++        httpd_UrlDelete( m_direct_url );
++    closeDirectReaders();
++    vlc_mutex_destroy( &m_direct_lock );
++
+     free( m_art_url );
+ 
+     vlc_cond_destroy(&m_stateChangedCond);
+@@ -406,8 +424,14 @@ void intf_sys_t::tryLoad()
+     assert( m_appTransportId.empty() == false );
+     // Reset the mediaSessionID to allow the new session to become the current one.
+     // we cannot start a new load when the last one is still processing
+-    m_last_request_id =
+-        m_communication->msgPlayerLoad( m_appTransportId, m_mime, m_meta );
++    /* PiecePlay: Direct Play loads the source file from where the phone was */
++    if( m_direct )
++        m_last_request_id =
++            m_communication->msgPlayerLoad( m_appTransportId, m_mime, m_meta,
++                                            getHttpDirectPath(), m_direct_start );
++    else
++        m_last_request_id =
++            m_communication->msgPlayerLoad( m_appTransportId, m_mime, m_meta );
+     if( m_last_request_id != ChromecastCommunication::kInvalidId )
+         m_state = Loading;
+ }
+@@ -421,6 +445,12 @@ void intf_sys_t::setRetryOnFail( bool enabled )
+ void intf_sys_t::setHasInput( const std::string mime_type )
+ {
+     vlc_mutex_locker locker(&m_lock);
++    loadLocked( mime_type );
++}
++
++/* PiecePlay: the body of setHasInput(), for Direct Play too. m_lock held. */
++void intf_sys_t::loadLocked( const std::string &mime_type )
++{
+     msg_Dbg( m_module, "Loading content" );
+ 
+     if( m_state == Dead )
+@@ -940,6 +970,15 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
+                 msg_Dbg( m_module, "New mediaSessionId: %" PRId64, m_mediaSessionId );
+                 /* PiecePlay: a volume set before the session started */
+                 sendVolume();
++                /* PiecePlay: a Direct Play seek asked while the LOAD was on its way */
++                if( m_direct && m_direct_seek >= 0 && !m_request_stop )
++                {
++                    m_communication->msgPlayerSeek( m_appTransportId, m_mediaSessionId,
++                                                    timeVLCToCC( m_direct_seek ) );
++                    m_cc_time = m_direct_seek;
++                    m_cc_time_date = mdate();
++                }
++                m_direct_seek = -1;
+             }
+ 
+             if (m_request_stop)
+@@ -959,6 +998,14 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
+             }
+             else if (newPlayerState == "BUFFERING")
+             {
++                /* PiecePlay: where it waits (a Direct Play seek, or the start) */
++                const json_value &currentTime = status[0]["currentTime"];
++                if( m_direct && ( currentTime.type == json_double
++                               || currentTime.type == json_integer ) )
++                {
++                    m_cc_time = timeCCToVLC( (double) currentTime );
++                    m_cc_time_date = mdate();
++                }
+                 if ( m_state != Buffering )
+                 {
+                     /* EOF when state goes from Playing to Buffering. There can
+@@ -971,6 +1018,14 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
+             }
+             else if (newPlayerState == "PAUSED")
+             {
++                /* PiecePlay: where it stopped (the TV's own pause too) */
++                const json_value &currentTime = status[0]["currentTime"];
++                if( m_direct && ( currentTime.type == json_double
++                               || currentTime.type == json_integer ) )
++                {
++                    m_cc_time = timeCCToVLC( (double) currentTime );
++                    m_cc_time_date = mdate();
++                }
+                 if ( m_state != Paused )
+                 {
+                     setState( Paused );
+@@ -1271,6 +1326,10 @@ vlc_tick_t intf_sys_t::getPlaybackTimestamp()
+                 m_last_request_id =
+                     m_communication->msgPlayerGetStatus( m_appTransportId );
+             }
++            /* PiecePlay: Direct Play does not count on while paused or
++             * buffering (the time is the receiver's own then) */
++            if( m_direct && m_state != Playing )
++                return m_cc_time;
+             return m_cc_time + now - m_cc_time_date;
+         }
+         default:
+@@ -1301,6 +1360,10 @@ void intf_sys_t::setState( States state )
+                 if (m_played_once && m_on_paused_changed != NULL)
+                     m_on_paused_changed(m_on_paused_changed_data, false);
+                 m_played_once = true;
++                /* PiecePlay: Direct Play falls back to the remux only when the
++                 * receiver could not start the file */
++                if (m_direct)
++                    m_retry_on_fail = false;
+                 break;
+             default:
+                 break;
+@@ -1310,6 +1373,339 @@ void intf_sys_t::setState( States state )
+     }
+ }
+ 
++/*****************************************************************************
++ * PiecePlay: Direct Play
++ *
++ * The receiver loads the source file itself from this httpd host, with byte
++ * ranges, instead of the remuxed live stream: it knows the length (position bar
++ * and times) and seeks in the file (SEEK). The demux filter asks for it when the
++ * app marked the media (CC_DIRECT_OPTION) and stops demuxing meanwhile.
++ *****************************************************************************/
++#define DIRECT_CHUNK      (256 * 1024)
++#define DIRECT_READERS_MAX 4
++
++std::string intf_sys_t::getHttpDirectPath() const
++{
++    return m_httpd.m_root + "/direct";
++}
++
++/* "bytes=a-b", "bytes=a-" or "bytes=-n", one range only. 1: a range, 0: none
++ * (the whole file), -1: it cannot be satisfied. */
++static int direct_parse_range( const char *psz, uint64_t size,
++                               uint64_t *pi_start, uint64_t *pi_end )
++{
++    if( psz == NULL )
++        return 0;
++    while( *psz == ' ' )
++        psz++;
++    if( strncasecmp( psz, "bytes=", 6 ) )
++        return 0;
++    psz += 6;
++    if( strchr( psz, ',' ) )
++        return 0; /* several ranges: the whole file */
++
++    char *psz_end;
++    if( *psz == '-' )
++    {
++        unsigned long long n = strtoull( psz + 1, &psz_end, 10 );
++        if( psz_end == psz + 1 || n == 0 )
++            return -1;
++        *pi_start = n >= size ? 0 : size - n;
++        *pi_end = size - 1;
++        return 1;
++    }
++    if( *psz < '0' || *psz > '9' )
++        return 0;
++    unsigned long long a = strtoull( psz, &psz_end, 10 );
++    if( *psz_end != '-' )
++        return 0;
++    if( a >= size )
++        return -1;
++    unsigned long long b = size - 1;
++    const char *psz_b = psz_end + 1;
++    if( *psz_b >= '0' && *psz_b <= '9' )
++    {
++        b = strtoull( psz_b, &psz_end, 10 );
++        if( b < a )
++            return 0;
++        if( b >= size )
++            b = size - 1;
++    }
++    *pi_start = a;
++    *pi_end = b;
++    return 1;
++}
++
++static int direct_http_cb( httpd_callback_sys_t *data, httpd_client_t *cl,
++                           httpd_message_t *answer, const httpd_message_t *query )
++{
++    intf_sys_t *p_sys = reinterpret_cast<intf_sys_t *>( data );
++    return p_sys->direct_http( cl, answer, query );
++}
++
++/* On the httpd thread, with the host lock held: never takes m_lock. The first
++ * call of a request answers the headers and the first chunk; httpd calls again
++ * with i_body_offset > 0 for each next chunk until a call gives no body. */
++int intf_sys_t::direct_http( httpd_client_t *cl, httpd_message_t *answer,
++                             const httpd_message_t *query )
++{
++    if( !answer || !query || !cl )
++        return VLC_SUCCESS;
++
++    answer->i_proto  = HTTPD_PROTO_HTTP;
++    answer->i_version= 0;
++    answer->i_type   = HTTPD_MSG_ANSWER;
++
++    direct_reader r;
++    r.s = NULL;
++
++    if( answer->i_body_offset == 0 )
++    {
++        /* A new request: what was left of the last one on this client goes */
++        stream_t *p_old = NULL;
++        vlc_mutex_lock( &m_direct_lock );
++        std::map<httpd_client_t *, direct_reader>::iterator it = m_direct_readers.find( cl );
++        if( it != m_direct_readers.end() )
++        {
++            p_old = it->second.s;
++            m_direct_readers.erase( it );
++        }
++        const std::string uri = m_direct_uri;
++        const std::string mime = m_direct_mime;
++        const uint64_t size = m_direct_size;
++        const unsigned gen = m_direct_gen;
++        vlc_mutex_unlock( &m_direct_lock );
++        if( p_old )
++            vlc_stream_Delete( p_old );
++
++        httpd_MsgAdd( answer, "Connection", "close" );
++        if( uri.empty() || size == 0 )
++        {
++            answer->i_status = 404;
++            httpd_MsgAdd( answer, "Content-Length", "0" );
++            return VLC_SUCCESS;
++        }
++
++        uint64_t start = 0, end = size - 1;
++        const int range = direct_parse_range( httpd_MsgGet( query, "Range" ),
++                                              size, &start, &end );
++        if( range < 0 )
++        {
++            answer->i_status = 416;
++            httpd_MsgAdd( answer, "Content-Range", "bytes */%" PRIu64, size );
++            httpd_MsgAdd( answer, "Content-Length", "0" );
++            return VLC_SUCCESS;
++        }
++
++        if( query->i_type != HTTPD_MSG_HEAD )
++        {
++            r.s = vlc_stream_NewURL( m_module, uri.c_str() );
++            if( r.s != NULL && start > 0 && vlc_stream_Seek( r.s, start ) != VLC_SUCCESS )
++            {
++                vlc_stream_Delete( r.s );
++                r.s = NULL;
++            }
++            if( r.s == NULL )
++            {
++                msg_Warn( m_module, "direct play: the source cannot be read" );
++                answer->i_status = 500;
++                httpd_MsgAdd( answer, "Content-Length", "0" );
++                return VLC_SUCCESS;
++            }
++        }
++
++        answer->i_status = range > 0 ? 206 : 200;
++        httpd_MsgAdd( answer, "Content-Type", "%s", mime.c_str() );
++        httpd_MsgAdd( answer, "Accept-Ranges", "bytes" );
++        httpd_MsgAdd( answer, "Content-Length", "%" PRIu64, end - start + 1 );
++        if( range > 0 )
++            httpd_MsgAdd( answer, "Content-Range", "bytes %" PRIu64 "-%" PRIu64 "/%" PRIu64,
++                          start, end, size );
++        if( r.s == NULL ) /* HEAD */
++            return VLC_SUCCESS;
++
++        r.pos = start;
++        r.end = end;
++        r.gen = gen;
++    }
++    else
++    {
++        vlc_mutex_lock( &m_direct_lock );
++        std::map<httpd_client_t *, direct_reader>::iterator it = m_direct_readers.find( cl );
++        if( it != m_direct_readers.end() )
++        {
++            r = it->second;
++            m_direct_readers.erase( it );
++        }
++        vlc_mutex_unlock( &m_direct_lock );
++        if( r.s == NULL )
++            return VLC_SUCCESS; /* nothing more: the answer ends */
++    }
++
++    /* One chunk, read without any lock (it can wait for the download) */
++    const uint64_t left = r.end - r.pos + 1;
++    const size_t want = left < DIRECT_CHUNK ? left : DIRECT_CHUNK;
++    uint8_t *p_data = (uint8_t *) malloc( want );
++    ssize_t got = p_data ? vlc_stream_Read( r.s, p_data, want ) : -1;
++    if( got <= 0 )
++    {
++        /* The receiver sees a short body and asks again with a range */
++        free( p_data );
++        vlc_stream_Delete( r.s );
++        return VLC_SUCCESS;
++    }
++    answer->p_body = p_data;
++    answer->i_body = got;
++    answer->i_body_offset += got;
++    r.pos += got;
++
++    if( r.pos > r.end )
++    {
++        vlc_stream_Delete( r.s );
++        return VLC_SUCCESS;
++    }
++
++    stream_t *p_drop = NULL;
++    vlc_mutex_lock( &m_direct_lock );
++    if( r.gen == m_direct_gen )
++    {
++        if( m_direct_readers.size() >= DIRECT_READERS_MAX )
++        {
++            /* A client that went away mid-answer is never told: drop one */
++            p_drop = m_direct_readers.begin()->second.s;
++            m_direct_readers.erase( m_direct_readers.begin() );
++        }
++        m_direct_readers[cl] = r;
++        r.s = NULL;
++    }
++    vlc_mutex_unlock( &m_direct_lock );
++    if( p_drop )
++        vlc_stream_Delete( p_drop );
++    if( r.s ) /* the source changed meanwhile */
++        vlc_stream_Delete( r.s );
++    return VLC_SUCCESS;
++}
++
++void intf_sys_t::closeDirectReaders()
++{
++    std::map<httpd_client_t *, direct_reader> readers;
++    vlc_mutex_lock( &m_direct_lock );
++    readers.swap( m_direct_readers );
++    m_direct_gen++;
++    vlc_mutex_unlock( &m_direct_lock );
++
++    for( std::map<httpd_client_t *, direct_reader>::iterator it = readers.begin();
++         it != readers.end(); ++it )
++        vlc_stream_Delete( it->second.s );
++}
++
++/* On the input thread (demux filter), m_lock not held */
++bool intf_sys_t::setDirect( const char *psz_uri, const char *psz_mime, vlc_tick_t start )
++{
++    if( psz_uri == NULL || psz_mime == NULL )
++    {
++        {
++            vlc_mutex_locker locker( &m_lock );
++            m_direct = false;
++            m_direct_seek = -1;
++        }
++        vlc_mutex_lock( &m_direct_lock );
++        m_direct_uri.clear();
++        m_direct_size = 0;
++        vlc_mutex_unlock( &m_direct_lock );
++        closeDirectReaders();
++        return false;
++    }
++
++    /* The size, for Content-Length and the ranges */
++    uint64_t size = 0;
++    stream_t *s = vlc_stream_NewURL( m_module, psz_uri );
++    if( s != NULL )
++    {
++        if( vlc_stream_GetSize( s, &size ) != VLC_SUCCESS )
++            size = 0;
++        vlc_stream_Delete( s );
++    }
++    if( size == 0 )
++    {
++        msg_Warn( m_module, "direct play: the source has no size" );
++        return false;
++    }
++
++    if( m_direct_url == NULL )
++    {
++        m_direct_url = httpd_UrlNew( m_httpd.m_host, getHttpDirectPath().c_str(),
++                                     NULL, NULL );
++        if( m_direct_url == NULL )
++            return false;
++        httpd_UrlCatch( m_direct_url, HTTPD_MSG_GET, direct_http_cb,
++                        (httpd_callback_sys_t *) this );
++        httpd_UrlCatch( m_direct_url, HTTPD_MSG_HEAD, direct_http_cb,
++                        (httpd_callback_sys_t *) this );
++    }
++
++    closeDirectReaders();
++    vlc_mutex_lock( &m_direct_lock );
++    m_direct_uri = psz_uri;
++    m_direct_mime = psz_mime;
++    m_direct_size = size;
++    vlc_mutex_unlock( &m_direct_lock );
++
++    vlc_mutex_locker locker( &m_lock );
++    msg_Dbg( m_module, "direct play: %s", psz_mime );
++    m_direct = true;
++    m_direct_start = start > 0 ? start : 0;
++    m_direct_seek = -1;
++    loadLocked( psz_mime );
++    /* A receiver that cannot play the file: the demux filter goes back to the
++     * remux (until the file plays once, see setState) */
++    m_retry_on_fail = true;
++    return true;
++}
++
++void intf_sys_t::requestSeek( vlc_tick_t time )
++{
++    vlc_mutex_locker locker( &m_lock );
++    if( !m_direct )
++        return;
++
++    m_cc_time = time;
++    m_cc_time_date = mdate();
++
++    if( m_request_load )
++        m_direct_start = time; /* the LOAD is not sent yet */
++    else if( !isStatePlaying() )
++    {
++        /* Ended (or stopped on the TV): load the file again from there */
++        m_direct_start = time;
++        loadLocked( m_mime );
++    }
++    else if( m_mediaSessionId == 0 || !m_communication )
++        m_direct_seek = time; /* sent with the media session */
++    else
++        m_communication->msgPlayerSeek( m_appTransportId, m_mediaSessionId,
++                                        timeVLCToCC( time ) );
++}
++
++bool intf_sys_t::isDirect() const
++{
++    vlc_mutex_locker locker( &m_lock );
++    return m_direct;
++}
++
++bool intf_sys_t::set_direct( void *pt, const char *psz_uri, const char *psz_mime,
++                             vlc_tick_t start )
++{
++    intf_sys_t *p_this = static_cast<intf_sys_t*>(pt);
++    return p_this->setDirect( psz_uri, psz_mime, start );
++}
++
++void intf_sys_t::request_seek( void *pt, vlc_tick_t time )
++{
++    intf_sys_t *p_this = static_cast<intf_sys_t*>(pt);
++    p_this->requestSeek( time );
++}
++
+ vlc_tick_t intf_sys_t::get_time(void *pt)
+ {
+     intf_sys_t *p_this = static_cast<intf_sys_t*>(pt);
+diff --git a/modules/stream_out/chromecast/chromecast_demux.cpp b/modules/stream_out/chromecast/chromecast_demux.cpp
+index e75f654..dbb04ba 100644
+--- a/modules/stream_out/chromecast/chromecast_demux.cpp
++++ b/modules/stream_out/chromecast/chromecast_demux.cpp
+@@ -31,6 +31,9 @@
+ #include <vlc_common.h>
+ #include <vlc_plugin.h>
+ #include <vlc_demux.h>
++#include <vlc_input.h>
++#include <vlc_interrupt.h>
++#include <vlc_modules.h>
+ 
+ #include "chromecast_common.h"
+ 
+@@ -45,6 +48,9 @@ struct demux_cc
+         :p_demux(demux)
+         ,p_renderer(renderer)
+         ,m_enabled( true )
++        ,m_direct( false )
++        ,m_direct_time( 0 )
++        ,m_direct_buffering( false )
+     {
+         init();
+     }
+@@ -141,6 +147,9 @@ struct demux_cc
+                                          on_paused_changed_cb, p_demux);
+ 
+         resetTimes();
++
++        /* PiecePlay: after resetTimes(), which would clear its last time */
++        initDirect();
+     }
+ 
+     /* PiecePlay: hand the input length to the renderer for the LOAD "duration" */
+@@ -156,9 +165,128 @@ struct demux_cc
+         }
+     }
+ 
++    /* PiecePlay: Direct Play when the app marked the media (CC_DIRECT_OPTION) and
++     * the source is a seekable mp4 or mkv file or http stream with a length */
++    char *getDirectMime()
++    {
++        input_item_t *p_item = p_demux->p_next->p_input ?
++                               input_GetItem( p_demux->p_next->p_input ) : NULL;
++        if( p_item == NULL )
++            return NULL;
++
++        const size_t i_name = strlen( CC_DIRECT_OPTION );
++        char *psz_mime = NULL;
++        vlc_mutex_lock( &p_item->lock );
++        for( int i = 0; i < p_item->i_options; ++i )
++        {
++            const char *psz_opt = p_item->ppsz_options[i];
++            while( *psz_opt == ':' )
++                psz_opt++;
++            if( strncmp( psz_opt, CC_DIRECT_OPTION, i_name ) == 0
++             && psz_opt[i_name] == '=' )
++            {
++                free( psz_mime );
++                psz_mime = strdup( psz_opt + i_name + 1 );
++            }
++        }
++        vlc_mutex_unlock( &p_item->lock );
++
++        if( psz_mime != NULL && strncmp( psz_mime, "video/", 6 )
++                             && strncmp( psz_mime, "audio/", 6 ) )
++        {
++            free( psz_mime ); /* "off" */
++            psz_mime = NULL;
++        }
++        return psz_mime;
++    }
++
++    void initDirect()
++    {
++        m_direct = false;
++        if( !m_can_seek || m_length <= 0 || p_demux->p_next->p_module == NULL )
++            return;
++
++        const char *psz_module = module_get_object( p_demux->p_next->p_module );
++        if( strcmp( psz_module, "mp4" ) && strcmp( psz_module, "mkv" ) )
++            return;
++
++        char *psz_mime = getDirectMime();
++        if( psz_mime == NULL )
++            return;
++
++        input_item_t *p_item = input_GetItem( p_demux->p_next->p_input );
++        char *psz_uri = input_item_GetURI( p_item );
++        if( psz_uri != NULL && ( !strncmp( psz_uri, "file://", 7 )
++                              || !strncmp( psz_uri, "http://", 7 ) ) )
++        {
++            vlc_tick_t start;
++            if( demux_Control( p_demux->p_next, DEMUX_GET_TIME, &start ) != VLC_SUCCESS
++             || start < 0 )
++                start = 0;
++            if( start > m_length )
++                start = m_length;
++
++            m_direct = p_renderer->pf_set_direct( p_renderer->p_opaque, psz_uri,
++                                                  psz_mime, start );
++            if( m_direct )
++            {
++                m_direct_time = start;
++                m_last_time = start;
++                m_last_pos = -1.0f;
++                m_direct_buffering = true;
++            }
++        }
++        msg_Dbg( p_demux, "Chromecast direct play: %s", m_direct ? "on" : "off" );
++        free( psz_uri );
++        free( psz_mime );
++    }
++
++    /* The receiver could not play the file: remux from where it was */
++    void leaveDirect()
++    {
++        msg_Warn( p_demux, "Chromecast direct play failed, remuxing" );
++        const vlc_tick_t time = m_direct_time;
++        m_direct = false;
++        p_renderer->pf_set_direct( p_renderer->p_opaque, NULL, NULL, 0 );
++        resetTimes();
++        seekBack( time, -1.0 );
++        resetDemuxEof();
++    }
++
++    /* No data reaches the es_out in Direct Play, so it would stay buffering after
++     * the start and each seek (the player's Buffering event below 100 %): give it a
++     * clock reference and end the buffering, as an empty es_out at EOF does. Once
++     * per reset (m_direct_buffering), as a clock update is not free otherwise. */
++    void endBuffering()
++    {
++        if( !m_direct_buffering )
++            return;
++        m_direct_buffering = false;
++        es_out_t *out = p_demux->p_next->out;
++        es_out_SetPCR( out, VLC_TICK_0 + m_direct_time );
++        bool b_empty;
++        es_out_Control( out, ES_OUT_GET_EMPTY, &b_empty );
++    }
++
++    void seekDirect( vlc_tick_t time )
++    {
++        if( time < 0 )
++            time = 0;
++        else if( m_length > 0 && time > m_length )
++            time = m_length;
++        m_direct_time = m_last_time = time;
++        m_direct_buffering = true; /* the input reset the es_out for the seek */
++        p_renderer->pf_request_seek( p_renderer->p_opaque, time );
++    }
++
+     void deinit()
+     {
+         assert(p_renderer);
++        if( m_direct )
++        {
++            m_direct = false;
++            p_renderer->pf_set_direct( p_renderer->p_opaque, NULL, NULL, 0 );
++        }
+         p_renderer->pf_set_meta( p_renderer->p_opaque, NULL );
+         p_renderer->pf_set_demux_enabled(p_renderer->p_opaque, false, NULL, NULL);
+     }
+@@ -206,6 +334,16 @@ struct demux_cc
+ 
+     vlc_tick_t getTime()
+     {
++        if( m_direct )
++        {
++            /* The receiver's time is the file's own */
++            vlc_tick_t cc_time = getCCTime();
++            if( cc_time != VLC_TICK_INVALID )
++                m_direct_time = cc_time;
++            m_last_time = m_direct_time;
++            return m_direct_time;
++        }
++
+         if( m_start_time < 0 )
+             return -1;
+ 
+@@ -220,6 +358,9 @@ struct demux_cc
+ 
+     double getPosition()
+     {
++        if( m_direct )
++            return m_length > 0 ? getTime() / double( m_length ) : -1;
++
+         if( m_length >= 0 && m_start_pos >= 0 )
+         {
+             m_last_pos = ( getCCTime() / double( m_length ) ) + m_start_pos;
+@@ -249,6 +390,27 @@ struct demux_cc
+         if ( !m_enabled )
+             return demux_Demux( p_demux->p_next );
+ 
++        /* PiecePlay: Direct Play: the receiver reads the file, nothing is
++         * demuxed here; wait for its end or an error */
++        if ( m_direct )
++        {
++            switch( p_renderer->pf_pace( p_renderer->p_opaque ) )
++            {
++                case CC_PACE_ERR:
++                    return VLC_DEMUXER_EGENERIC;
++                case CC_PACE_ERR_RETRY:
++                    leaveDirect();
++                    return VLC_DEMUXER_SUCCESS;
++                case CC_PACE_OK_ENDED:
++                    return VLC_DEMUXER_EOF;
++                default:
++                    endBuffering();
++                    /* Yield to the input controls (interruptible) */
++                    vlc_msleep_i11e( INT64_C(50000) );
++                    return VLC_DEMUXER_SUCCESS;
++            }
++        }
++
+         /* The CC sout is not pacing, so we pace here */
+         int pace = p_renderer->pf_pace( p_renderer->p_opaque );
+         switch (pace)
+@@ -364,6 +526,13 @@ struct demux_cc
+         case DEMUX_SET_POSITION:
+         {
+             double pos = va_arg( args, double );
++            if( m_direct )
++            {
++                if( m_length <= 0 )
++                    return VLC_EGENERIC;
++                seekDirect( pos * m_length );
++                return VLC_SUCCESS;
++            }
+             /* Force imprecise seek */
+             int ret = demux_Control( p_demux->p_next, DEMUX_SET_POSITION, pos, false );
+             if( ret != VLC_SUCCESS )
+@@ -376,6 +545,11 @@ struct demux_cc
+         case DEMUX_SET_TIME:
+         {
+             vlc_tick_t time = va_arg( args, int64_t );
++            if( m_direct )
++            {
++                seekDirect( time );
++                return VLC_SUCCESS;
++            }
+             /* Force imprecise seek */
+             int ret = demux_Control( p_demux->p_next, DEMUX_SET_TIME, time, false );
+             if( ret != VLC_SUCCESS )
+@@ -397,6 +571,9 @@ struct demux_cc
+             break;
+         }
+         case DEMUX_SET_ES:
++            /* PiecePlay: the receiver plays the file's own tracks */
++            if( m_direct )
++                break;
+             /* Seek back to the last known pos when changing tracks. This will
+              * flush sout streams, make sout del/add called right away and
+              * clear CC buffers. */
+@@ -462,6 +639,9 @@ protected:
+     bool          m_can_seek;
+     bool          m_enabled;
+     bool          m_demux_eof;
++    bool          m_direct;      /* PiecePlay: the receiver reads the source file */
++    vlc_tick_t    m_direct_time; /* the receiver's last known time */
++    bool          m_direct_buffering; /* the es_out waits for data that never comes */
+     double        m_start_pos;
+     double        m_last_pos;
+     vlc_tick_t    m_start_time;
+-- 
+2.43.0
+
