@@ -1,5 +1,5 @@
-From 237cc1dd419308edbc44feca249431b5f7ad3d3c Mon Sep 17 00:00:00 2001
-Message-Id: <237cc1dd419308edbc44feca249431b5f7ad3d3c.1796298001.git.build@localhost>
+From 74210a984327aa8d6248f872fb5c7f7b11d08f79 Mon Sep 17 00:00:00 2001
+Message-Id: <74210a984327aa8d6248f872fb5c7f7b11d08f79.1796298600.git.build@localhost>
 From: PiecePlay LibVLC build <build@localhost>
 Date: Sat, 4 Jul 2026 16:12:55 +0000
 Subject: [PATCH] chromecast: Direct Play: serve the source file with byte
@@ -25,15 +25,15 @@ does not stop the receiver on flush or on its streams' end.
 When the receiver cannot play the file (LOAD_FAILED before it ever played),
 the demux filter goes back to the remux from the same position. "off" or no
 option keeps the remux path as before. The source URL is not logged.
-Message-Id: <237cc1dd419308edbc44feca249431b5f7ad3d3c.1796298001.git.build@localhost>
+Message-Id: <74210a984327aa8d6248f872fb5c7f7b11d08f79.1796298600.git.build@localhost>
 ---
  modules/stream_out/chromecast/cast.cpp        |  12 +-
  modules/stream_out/chromecast/chromecast.h    |  44 +-
  .../stream_out/chromecast/chromecast_common.h |  15 +
  .../chromecast/chromecast_communication.cpp   |  36 +-
  .../stream_out/chromecast/chromecast_ctrl.cpp | 400 +++++++++++++++++-
- .../chromecast/chromecast_demux.cpp           | 180 ++++++++
- 6 files changed, 676 insertions(+), 11 deletions(-)
+ .../chromecast/chromecast_demux.cpp           | 193 +++++++++
+ 6 files changed, 689 insertions(+), 11 deletions(-)
 
 diff --git a/modules/stream_out/chromecast/cast.cpp b/modules/stream_out/chromecast/cast.cpp
 index d694740..e67c09b 100644
@@ -771,7 +771,7 @@ index 76002bb..4c2df91 100644
  {
      intf_sys_t *p_this = static_cast<intf_sys_t*>(pt);
 diff --git a/modules/stream_out/chromecast/chromecast_demux.cpp b/modules/stream_out/chromecast/chromecast_demux.cpp
-index e75f654..dbb04ba 100644
+index e75f654..ebdb61e 100644
 --- a/modules/stream_out/chromecast/chromecast_demux.cpp
 +++ b/modules/stream_out/chromecast/chromecast_demux.cpp
 @@ -31,6 +31,9 @@
@@ -804,7 +804,7 @@ index e75f654..dbb04ba 100644
      }
  
      /* PiecePlay: hand the input length to the renderer for the LOAD "duration" */
-@@ -156,9 +165,128 @@ struct demux_cc
+@@ -156,9 +165,141 @@ struct demux_cc
          }
      }
  
@@ -846,21 +846,31 @@ index e75f654..dbb04ba 100644
 +    void initDirect()
 +    {
 +        m_direct = false;
-+        if( !m_can_seek || m_length <= 0 || p_demux->p_next->p_module == NULL )
-+            return;
-+
-+        const char *psz_module = module_get_object( p_demux->p_next->p_module );
-+        if( strcmp( psz_module, "mp4" ) && strcmp( psz_module, "mkv" ) )
-+            return;
-+
++        /* Each reason is logged (never the source URL): a media the app marked
++         * that still goes the remux way says why */
++        const char *psz_off = NULL;
++        const char *psz_module = p_demux->p_next->p_module ?
++                                 module_get_object( p_demux->p_next->p_module ) : "";
 +        char *psz_mime = getDirectMime();
++        char *psz_uri = NULL;
 +        if( psz_mime == NULL )
-+            return;
++            psz_off = "not marked";
++        else if( !m_can_seek )
++            psz_off = "not seekable";
++        else if( m_length <= 0 )
++            psz_off = "no length";
++        else if( strcmp( psz_module, "mp4" ) && strcmp( psz_module, "mkv" ) )
++            psz_off = "not mp4/mkv";
++        else
++        {
++            input_item_t *p_item = input_GetItem( p_demux->p_next->p_input );
++            psz_uri = input_item_GetURI( p_item );
++            if( psz_uri == NULL || ( strncmp( psz_uri, "file://", 7 )
++                                  && strncmp( psz_uri, "http://", 7 ) ) )
++                psz_off = "not file or http";
++        }
 +
-+        input_item_t *p_item = input_GetItem( p_demux->p_next->p_input );
-+        char *psz_uri = input_item_GetURI( p_item );
-+        if( psz_uri != NULL && ( !strncmp( psz_uri, "file://", 7 )
-+                              || !strncmp( psz_uri, "http://", 7 ) ) )
++        if( psz_off == NULL )
 +        {
 +            vlc_tick_t start;
 +            if( demux_Control( p_demux->p_next, DEMUX_GET_TIME, &start ) != VLC_SUCCESS
@@ -878,8 +888,11 @@ index e75f654..dbb04ba 100644
 +                m_last_pos = -1.0f;
 +                m_direct_buffering = true;
 +            }
++            else
++                psz_off = "source refused";
 +        }
-+        msg_Dbg( p_demux, "Chromecast direct play: %s", m_direct ? "on" : "off" );
++        msg_Dbg( p_demux, "Chromecast direct play: %s (%s, demux %s)",
++                 m_direct ? "on" : "off", psz_off ? psz_off : psz_mime, psz_module );
 +        free( psz_uri );
 +        free( psz_mime );
 +    }
@@ -933,7 +946,7 @@ index e75f654..dbb04ba 100644
          p_renderer->pf_set_meta( p_renderer->p_opaque, NULL );
          p_renderer->pf_set_demux_enabled(p_renderer->p_opaque, false, NULL, NULL);
      }
-@@ -206,6 +334,16 @@ struct demux_cc
+@@ -206,6 +347,16 @@ struct demux_cc
  
      vlc_tick_t getTime()
      {
@@ -950,7 +963,7 @@ index e75f654..dbb04ba 100644
          if( m_start_time < 0 )
              return -1;
  
-@@ -220,6 +358,9 @@ struct demux_cc
+@@ -220,6 +371,9 @@ struct demux_cc
  
      double getPosition()
      {
@@ -960,7 +973,7 @@ index e75f654..dbb04ba 100644
          if( m_length >= 0 && m_start_pos >= 0 )
          {
              m_last_pos = ( getCCTime() / double( m_length ) ) + m_start_pos;
-@@ -249,6 +390,27 @@ struct demux_cc
+@@ -249,6 +403,27 @@ struct demux_cc
          if ( !m_enabled )
              return demux_Demux( p_demux->p_next );
  
@@ -988,7 +1001,7 @@ index e75f654..dbb04ba 100644
          /* The CC sout is not pacing, so we pace here */
          int pace = p_renderer->pf_pace( p_renderer->p_opaque );
          switch (pace)
-@@ -364,6 +526,13 @@ struct demux_cc
+@@ -364,6 +539,13 @@ struct demux_cc
          case DEMUX_SET_POSITION:
          {
              double pos = va_arg( args, double );
@@ -1002,7 +1015,7 @@ index e75f654..dbb04ba 100644
              /* Force imprecise seek */
              int ret = demux_Control( p_demux->p_next, DEMUX_SET_POSITION, pos, false );
              if( ret != VLC_SUCCESS )
-@@ -376,6 +545,11 @@ struct demux_cc
+@@ -376,6 +558,11 @@ struct demux_cc
          case DEMUX_SET_TIME:
          {
              vlc_tick_t time = va_arg( args, int64_t );
@@ -1014,7 +1027,7 @@ index e75f654..dbb04ba 100644
              /* Force imprecise seek */
              int ret = demux_Control( p_demux->p_next, DEMUX_SET_TIME, time, false );
              if( ret != VLC_SUCCESS )
-@@ -397,6 +571,9 @@ struct demux_cc
+@@ -397,6 +584,9 @@ struct demux_cc
              break;
          }
          case DEMUX_SET_ES:
@@ -1024,7 +1037,7 @@ index e75f654..dbb04ba 100644
              /* Seek back to the last known pos when changing tracks. This will
               * flush sout streams, make sout del/add called right away and
               * clear CC buffers. */
-@@ -462,6 +639,9 @@ protected:
+@@ -462,6 +652,9 @@ protected:
      bool          m_can_seek;
      bool          m_enabled;
      bool          m_demux_eof;
