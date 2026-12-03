@@ -1,5 +1,5 @@
-From 74210a984327aa8d6248f872fb5c7f7b11d08f79 Mon Sep 17 00:00:00 2001
-Message-Id: <74210a984327aa8d6248f872fb5c7f7b11d08f79.1796298600.git.build@localhost>
+From b7de21c379e6b0bb9bbfdafb646d4ee9fc6ee870 Mon Sep 17 00:00:00 2001
+Message-Id: <b7de21c379e6b0bb9bbfdafb646d4ee9fc6ee870.1796310000.git.build@localhost>
 From: PiecePlay LibVLC build <build@localhost>
 Date: Sat, 4 Jul 2026 16:12:55 +0000
 Subject: [PATCH] chromecast: Direct Play: serve the source file with byte
@@ -22,18 +22,21 @@ receiver's time as the file's time, a seek is the receiver's SEEK
 buffering is ended (it gets no data). The sout drops what was queued and
 does not stop the receiver on flush or on its streams' end.
 
-When the receiver cannot play the file (LOAD_FAILED before it ever played),
-the demux filter goes back to the remux from the same position. "off" or no
+When the receiver cannot play the file (LOAD_FAILED, an IDLE or empty status,
+or its app closed, before it played for 5 s; some report PLAYING and a decode
+error at once), the demux filter goes back to the remux from the same
+position, launching the receiver app again if it was closed. The requested
+ranges are logged at debug level. "off" or no
 option keeps the remux path as before. The source URL is not logged.
-Message-Id: <74210a984327aa8d6248f872fb5c7f7b11d08f79.1796298600.git.build@localhost>
+Message-Id: <b7de21c379e6b0bb9bbfdafb646d4ee9fc6ee870.1796310000.git.build@localhost>
 ---
  modules/stream_out/chromecast/cast.cpp        |  12 +-
- modules/stream_out/chromecast/chromecast.h    |  44 +-
+ modules/stream_out/chromecast/chromecast.h    |  45 +-
  .../stream_out/chromecast/chromecast_common.h |  15 +
  .../chromecast/chromecast_communication.cpp   |  36 +-
- .../stream_out/chromecast/chromecast_ctrl.cpp | 400 +++++++++++++++++-
- .../chromecast/chromecast_demux.cpp           | 193 +++++++++
- 6 files changed, 689 insertions(+), 11 deletions(-)
+ .../stream_out/chromecast/chromecast_ctrl.cpp | 442 +++++++++++++++++-
+ .../chromecast/chromecast_demux.cpp           | 193 ++++++++
+ 6 files changed, 730 insertions(+), 13 deletions(-)
 
 diff --git a/modules/stream_out/chromecast/cast.cpp b/modules/stream_out/chromecast/cast.cpp
 index d694740..e67c09b 100644
@@ -73,7 +76,7 @@ index d694740..e67c09b 100644
      if ( next_id == NULL )
          return;
 diff --git a/modules/stream_out/chromecast/chromecast.h b/modules/stream_out/chromecast/chromecast.h
-index fa7cad9..b9c130c 100644
+index fa7cad9..6e68cf7 100644
 --- a/modules/stream_out/chromecast/chromecast.h
 +++ b/modules/stream_out/chromecast/chromecast.h
 @@ -38,6 +38,7 @@
@@ -149,7 +152,7 @@ index fa7cad9..b9c130c 100644
      /* PiecePlay: the player volume and mute go to the receiver (SET_VOLUME) */
      static int player_volume_changed(vlc_object_t *, const char *, vlc_value_t,
                                       vlc_value_t, void *);
-@@ -321,6 +340,27 @@ private:
+@@ -321,6 +340,28 @@ private:
  
      /* PiecePlay: one LAUNCH retry after a CANCELLED launch */
      bool  m_launch_retried;
@@ -160,6 +163,7 @@ index fa7cad9..b9c130c 100644
 +    bool          m_direct;
 +    vlc_tick_t    m_direct_start;   /* where the LOAD starts */
 +    vlc_tick_t    m_direct_seek;    /* a seek asked before the media session, or -1 */
++    vlc_tick_t    m_direct_playing_since; /* the first PLAYING of the file, or invalid */
 +    httpd_url_t  *m_direct_url;
 +    vlc_mutex_t   m_direct_lock;
 +    std::string   m_direct_uri;
@@ -283,7 +287,7 @@ index d314632..78a1c50 100644
  {
      assert(mediaSessionId != 0);
 diff --git a/modules/stream_out/chromecast/chromecast_ctrl.cpp b/modules/stream_out/chromecast/chromecast_ctrl.cpp
-index 76002bb..4c2df91 100644
+index 76002bb..23a8d97 100644
 --- a/modules/stream_out/chromecast/chromecast_ctrl.cpp
 +++ b/modules/stream_out/chromecast/chromecast_ctrl.cpp
 @@ -36,6 +36,7 @@
@@ -294,7 +298,16 @@ index 76002bb..4c2df91 100644
  
  #include <vlc_fixups.h>
  #include <vlc_stream.h>
-@@ -149,6 +150,8 @@ intf_sys_t::intf_sys_t(vlc_object_t * const p_this, int port, std::string device
+@@ -46,6 +47,8 @@
+ /* deadline regarding pings sent from receiver */
+ #define PING_WAIT_TIME 6000
+ #define PING_WAIT_RETRIES 1
++/* PiecePlay: how long a Direct Play plays before its remux fallback ends */
++#define DIRECT_PLAYED_DELAY (INT64_C(5) * CLOCK_FREQ)
+ 
+ static int httpd_file_fill_cb( httpd_file_sys_t *data, httpd_file_t *http_file,
+                           uint8_t *psz_request, uint8_t **pp_data, int *pi_data );
+@@ -149,6 +152,8 @@ intf_sys_t::intf_sys_t(vlc_object_t * const p_this, int port, std::string device
      m_common.pf_send_input_event = send_input_event;
      m_common.pf_set_pause_state  = set_pause_state;
      m_common.pf_set_meta         = set_meta;
@@ -303,7 +316,7 @@ index 76002bb..4c2df91 100644
  
      /* PiecePlay: volume state, before the thread can read it (sendVolume) */
      m_player = NULL;
-@@ -157,6 +160,15 @@ intf_sys_t::intf_sys_t(vlc_object_t * const p_this, int port, std::string device
+@@ -157,6 +162,16 @@ intf_sys_t::intf_sys_t(vlc_object_t * const p_this, int port, std::string device
      m_volume_set = false;
      m_launch_retried = false;
  
@@ -311,6 +324,7 @@ index 76002bb..4c2df91 100644
 +    m_direct = false;
 +    m_direct_start = 0;
 +    m_direct_seek = -1;
++    m_direct_playing_since = VLC_TICK_INVALID;
 +    m_direct_url = NULL;
 +    m_direct_size = 0;
 +    m_direct_gen = 0;
@@ -319,7 +333,7 @@ index 76002bb..4c2df91 100644
      assert( var_Type( m_module->obj.parent->obj.parent, CC_SHARED_VAR_NAME) == 0 );
      if (var_Create( m_module->obj.parent->obj.parent, CC_SHARED_VAR_NAME, VLC_VAR_ADDRESS ) == VLC_SUCCESS )
          var_SetAddress( m_module->obj.parent->obj.parent, CC_SHARED_VAR_NAME, &m_common );
-@@ -236,6 +248,12 @@ intf_sys_t::~intf_sys_t()
+@@ -236,6 +251,12 @@ intf_sys_t::~intf_sys_t()
      if( m_httpd_file )
          httpd_FileDelete( m_httpd_file );
  
@@ -332,7 +346,7 @@ index 76002bb..4c2df91 100644
      free( m_art_url );
  
      vlc_cond_destroy(&m_stateChangedCond);
-@@ -406,8 +424,14 @@ void intf_sys_t::tryLoad()
+@@ -406,8 +427,14 @@ void intf_sys_t::tryLoad()
      assert( m_appTransportId.empty() == false );
      // Reset the mediaSessionID to allow the new session to become the current one.
      // we cannot start a new load when the last one is still processing
@@ -349,7 +363,7 @@ index 76002bb..4c2df91 100644
      if( m_last_request_id != ChromecastCommunication::kInvalidId )
          m_state = Loading;
  }
-@@ -421,6 +445,12 @@ void intf_sys_t::setRetryOnFail( bool enabled )
+@@ -421,6 +448,12 @@ void intf_sys_t::setRetryOnFail( bool enabled )
  void intf_sys_t::setHasInput( const std::string mime_type )
  {
      vlc_mutex_locker locker(&m_lock);
@@ -362,7 +376,63 @@ index 76002bb..4c2df91 100644
      msg_Dbg( m_module, "Loading content" );
  
      if( m_state == Dead )
-@@ -940,6 +970,15 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
+@@ -524,6 +557,14 @@ int intf_sys_t::pace()
+     vlc_mutex_locker locker(&m_lock);
+ 
+     m_interrupted = false;
++    /* PiecePlay: Direct Play that played long enough keeps no fallback */
++    if( m_direct && m_retry_on_fail && m_state == Playing
++     && m_direct_playing_since != VLC_TICK_INVALID
++     && mdate() - m_direct_playing_since > DIRECT_PLAYED_DELAY )
++    {
++        msg_Dbg( m_module, "Chromecast direct play: playing" );
++        m_retry_on_fail = false;
++    }
+     vlc_interrupt_register( interrupt_wake_up_cb, this );
+     int ret = 0;
+     vlc_tick_t deadline = mdate() + INT64_C(500000);
+@@ -542,7 +583,9 @@ int intf_sys_t::pace()
+     {
+         if( m_state == LoadFailed && m_retry_on_fail )
+         {
+-            m_state = Ready;
++            /* PiecePlay: a receiver may close its app on the error: the
++             * retry launches it again */
++            m_state = m_appTransportId.empty() ? Connected : Ready;
+             return CC_PACE_ERR_RETRY;
+         }
+         return CC_PACE_ERR;
+@@ -793,7 +836,17 @@ bool intf_sys_t::processReceiverMessage( const castchannel::CastMessage& msg )
+         case Ready:
+         case TakenOver:
+         case Dead:
+-            if ( p_app == NULL )
++        case LoadFailed: /* PiecePlay: closed after a Direct Play error */
++            if ( p_app == NULL && m_direct && m_retry_on_fail )
++            {
++                /* PiecePlay: the receiver gave up on the source file and
++                 * closed its app: retry with the remux (pace()) */
++                msg_Warn( m_module, "Media receiver application got closed, direct play failed" );
++                m_appTransportId = "";
++                m_mediaSessionId = 0;
++                setState( LoadFailed );
++            }
++            else if ( p_app == NULL && m_state != LoadFailed )
+             {
+                 msg_Warn( m_module, "Media receiver application got closed." );
+                 setState( Stopped );
+@@ -922,6 +975,10 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
+                 }
+                 else if ( idleReason == "ERROR" && m_state == Playing )
+                     setState( LoadFailed );
++                /* PiecePlay: a Direct Play the receiver dropped at once */
++                else if ( m_direct && m_retry_on_fail
++                       && ( m_state == Playing || m_state == Paused ) )
++                    setState( LoadFailed );
+                 else if ( m_state == Buffering )
+                     setState( LoadFailed );
+                 else
+@@ -940,6 +997,15 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
                  msg_Dbg( m_module, "New mediaSessionId: %" PRId64, m_mediaSessionId );
                  /* PiecePlay: a volume set before the session started */
                  sendVolume();
@@ -378,7 +448,7 @@ index 76002bb..4c2df91 100644
              }
  
              if (m_request_stop)
-@@ -959,6 +998,14 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
+@@ -959,6 +1025,14 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
              }
              else if (newPlayerState == "BUFFERING")
              {
@@ -393,7 +463,7 @@ index 76002bb..4c2df91 100644
                  if ( m_state != Buffering )
                  {
                      /* EOF when state goes from Playing to Buffering. There can
-@@ -971,6 +1018,14 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
+@@ -971,6 +1045,14 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
              }
              else if (newPlayerState == "PAUSED")
              {
@@ -408,7 +478,7 @@ index 76002bb..4c2df91 100644
                  if ( m_state != Paused )
                  {
                      setState( Paused );
-@@ -1271,6 +1326,10 @@ vlc_tick_t intf_sys_t::getPlaybackTimestamp()
+@@ -1271,6 +1353,10 @@ vlc_tick_t intf_sys_t::getPlaybackTimestamp()
                  m_last_request_id =
                      m_communication->msgPlayerGetStatus( m_appTransportId );
              }
@@ -419,18 +489,20 @@ index 76002bb..4c2df91 100644
              return m_cc_time + now - m_cc_time_date;
          }
          default:
-@@ -1301,6 +1360,10 @@ void intf_sys_t::setState( States state )
+@@ -1301,6 +1387,12 @@ void intf_sys_t::setState( States state )
                  if (m_played_once && m_on_paused_changed != NULL)
                      m_on_paused_changed(m_on_paused_changed_data, false);
                  m_played_once = true;
 +                /* PiecePlay: Direct Play falls back to the remux only when the
-+                 * receiver could not start the file */
-+                if (m_direct)
-+                    m_retry_on_fail = false;
++                 * receiver could not play the file: some report PLAYING and then
++                 * a decode error at once, so the fallback stays for a while
++                 * (pace() ends it, DIRECT_PLAYED_DELAY) */
++                if (m_direct && m_direct_playing_since == VLC_TICK_INVALID)
++                    m_direct_playing_since = mdate();
                  break;
              default:
                  break;
-@@ -1310,6 +1373,339 @@ void intf_sys_t::setState( States state )
+@@ -1310,6 +1402,348 @@ void intf_sys_t::setState( States state )
      }
  }
  
@@ -550,6 +622,11 @@ index 76002bb..4c2df91 100644
 +        uint64_t start = 0, end = size - 1;
 +        const int range = direct_parse_range( httpd_MsgGet( query, "Range" ),
 +                                              size, &start, &end );
++        /* Debug: what the receiver asks (no address, no name) */
++        msg_Dbg( m_module, "direct play: %s %s %" PRIu64 "-%" PRIu64 "/%" PRIu64,
++                 query->i_type == HTTPD_MSG_HEAD ? "HEAD" : "GET",
++                 range > 0 ? "range" : range < 0 ? "bad range" : "whole",
++                 start, end, size );
 +        if( range < 0 )
 +        {
 +            answer->i_status = 416;
@@ -611,6 +688,7 @@ index 76002bb..4c2df91 100644
 +    if( got <= 0 )
 +    {
 +        /* The receiver sees a short body and asks again with a range */
++        msg_Warn( m_module, "direct play: read failed at %" PRIu64, r.pos );
 +        free( p_data );
 +        vlc_stream_Delete( r.s );
 +        return VLC_SUCCESS;
@@ -622,6 +700,7 @@ index 76002bb..4c2df91 100644
 +
 +    if( r.pos > r.end )
 +    {
++        msg_Dbg( m_module, "direct play: answer sent up to %" PRIu64, r.end );
 +        vlc_stream_Delete( r.s );
 +        return VLC_SUCCESS;
 +    }
@@ -669,6 +748,7 @@ index 76002bb..4c2df91 100644
 +            vlc_mutex_locker locker( &m_lock );
 +            m_direct = false;
 +            m_direct_seek = -1;
++            m_direct_playing_since = VLC_TICK_INVALID;
 +        }
 +        vlc_mutex_lock( &m_direct_lock );
 +        m_direct_uri.clear();
@@ -717,6 +797,7 @@ index 76002bb..4c2df91 100644
 +    m_direct = true;
 +    m_direct_start = start > 0 ? start : 0;
 +    m_direct_seek = -1;
++    m_direct_playing_since = VLC_TICK_INVALID;
 +    loadLocked( psz_mime );
 +    /* A receiver that cannot play the file: the demux filter goes back to the
 +     * remux (until the file plays once, see setState) */
