@@ -1,5 +1,5 @@
-From cc89c02b4eb731fba210df0affb7ff2c1fe03e76 Mon Sep 17 00:00:00 2001
-Message-Id: <cc89c02b4eb731fba210df0affb7ff2c1fe03e76.1796313600.git.build@localhost>
+From 0342f7afac6f5ffa34b683e788a4e0a88cf1517f Mon Sep 17 00:00:00 2001
+Message-Id: <0342f7afac6f5ffa34b683e788a4e0a88cf1517f.1796317200.git.build@localhost>
 From: PiecePlay LibVLC build <build@localhost>
 Date: Sat, 4 Jul 2026 16:12:55 +0000
 Subject: [PATCH] chromecast: Direct Play: serve the source file with byte
@@ -28,18 +28,18 @@ error at once), the demux filter goes back to the remux from the same
 position. As such a receiver closes its app on the error, the remux
 launches it again (after 1.5 s, once the failed app is gone) instead of
 loading into the closing app, whose LOAD failure would make VLC transcode
-the video. The requested
+the video; meanwhile a late media status of the failed app is ignored. The requested
 ranges are logged at debug level. "off" or no
 option keeps the remux path as before. The source URL is not logged.
-Message-Id: <cc89c02b4eb731fba210df0affb7ff2c1fe03e76.1796313600.git.build@localhost>
+Message-Id: <0342f7afac6f5ffa34b683e788a4e0a88cf1517f.1796317200.git.build@localhost>
 ---
  modules/stream_out/chromecast/cast.cpp        |  12 +-
  modules/stream_out/chromecast/chromecast.h    |  46 +-
  .../stream_out/chromecast/chromecast_common.h |  15 +
  .../chromecast/chromecast_communication.cpp   |  36 +-
- .../stream_out/chromecast/chromecast_ctrl.cpp | 468 +++++++++++++++++-
- .../chromecast/chromecast_demux.cpp           | 193 ++++++++
- 6 files changed, 755 insertions(+), 15 deletions(-)
+ .../stream_out/chromecast/chromecast_ctrl.cpp | 478 +++++++++++++++++-
+ .../chromecast/chromecast_demux.cpp           | 193 +++++++
+ 6 files changed, 765 insertions(+), 15 deletions(-)
 
 diff --git a/modules/stream_out/chromecast/cast.cpp b/modules/stream_out/chromecast/cast.cpp
 index d694740..e67c09b 100644
@@ -291,7 +291,7 @@ index d314632..78a1c50 100644
  {
      assert(mediaSessionId != 0);
 diff --git a/modules/stream_out/chromecast/chromecast_ctrl.cpp b/modules/stream_out/chromecast/chromecast_ctrl.cpp
-index 76002bb..bea8020 100644
+index 76002bb..4639cba 100644
 --- a/modules/stream_out/chromecast/chromecast_ctrl.cpp
 +++ b/modules/stream_out/chromecast/chromecast_ctrl.cpp
 @@ -36,6 +36,7 @@
@@ -468,7 +468,24 @@ index 76002bb..bea8020 100644
              // else: fall through and warn
          default:
              msg_Warn( m_module, "Unexpected RECEIVER_STATUS with state %s. "
-@@ -922,6 +997,10 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
+@@ -895,6 +970,16 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
+             return;
+         }
+ 
++        /* PiecePlay: no receiver app now (a Direct Play failed and the remux
++         * waits to launch it again): a late status of the failed app would
++         * set Ready and LOAD into nothing */
++        if ( m_state == Connected || m_state == Launching || m_state == Connecting )
++        {
++            msg_Dbg( m_module, "Ignoring MEDIA_STATUS while %s", StateToStr( m_state ) );
++            json_value_free(p_data);
++            return;
++        }
++
+         if (newPlayerState == "IDLE" || newPlayerState.empty() == true )
+         {
+             /* Idle state is expected when the media receiver application is
+@@ -922,6 +1007,10 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
                  }
                  else if ( idleReason == "ERROR" && m_state == Playing )
                      setState( LoadFailed );
@@ -479,7 +496,7 @@ index 76002bb..bea8020 100644
                  else if ( m_state == Buffering )
                      setState( LoadFailed );
                  else
-@@ -940,6 +1019,15 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
+@@ -940,6 +1029,15 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
                  msg_Dbg( m_module, "New mediaSessionId: %" PRId64, m_mediaSessionId );
                  /* PiecePlay: a volume set before the session started */
                  sendVolume();
@@ -495,7 +512,7 @@ index 76002bb..bea8020 100644
              }
  
              if (m_request_stop)
-@@ -959,6 +1047,14 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
+@@ -959,6 +1057,14 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
              }
              else if (newPlayerState == "BUFFERING")
              {
@@ -510,7 +527,7 @@ index 76002bb..bea8020 100644
                  if ( m_state != Buffering )
                  {
                      /* EOF when state goes from Playing to Buffering. There can
-@@ -971,6 +1067,14 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
+@@ -971,6 +1077,14 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
              }
              else if (newPlayerState == "PAUSED")
              {
@@ -525,7 +542,7 @@ index 76002bb..bea8020 100644
                  if ( m_state != Paused )
                  {
                      setState( Paused );
-@@ -1271,6 +1375,10 @@ vlc_tick_t intf_sys_t::getPlaybackTimestamp()
+@@ -1271,6 +1385,10 @@ vlc_tick_t intf_sys_t::getPlaybackTimestamp()
                  m_last_request_id =
                      m_communication->msgPlayerGetStatus( m_appTransportId );
              }
@@ -536,7 +553,7 @@ index 76002bb..bea8020 100644
              return m_cc_time + now - m_cc_time_date;
          }
          default:
-@@ -1301,6 +1409,12 @@ void intf_sys_t::setState( States state )
+@@ -1301,6 +1419,12 @@ void intf_sys_t::setState( States state )
                  if (m_played_once && m_on_paused_changed != NULL)
                      m_on_paused_changed(m_on_paused_changed_data, false);
                  m_played_once = true;
@@ -549,7 +566,7 @@ index 76002bb..bea8020 100644
                  break;
              default:
                  break;
-@@ -1310,6 +1424,348 @@ void intf_sys_t::setState( States state )
+@@ -1310,6 +1434,348 @@ void intf_sys_t::setState( States state )
      }
  }
  
