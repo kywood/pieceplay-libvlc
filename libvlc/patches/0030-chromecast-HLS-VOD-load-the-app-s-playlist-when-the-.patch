@@ -1,0 +1,287 @@
+From e29208cd33762ecade4827d6c49e211d4d603972 Mon Sep 17 00:00:00 2001
+Message-Id: <e29208cd33762ecade4827d6c49e211d4d603972.1796400000.git.build@localhost>
+From: PiecePlay LibVLC build <build@localhost>
+Date: Sat, 4 Jul 2026 16:12:55 +0000
+Subject: [PATCH] chromecast: HLS VOD: load the app's playlist when the file
+ cannot go as it is
+
+PiecePlay. A file the receiver cannot play as it is (5.1 sound: U+tv UHD3
+fails on surround AAC and plays AC-3 and E-AC-3 without sound) went the
+remuxed live way, so the TV showed no position bar or times.
+
+When the app marks the media with ":pieceplay-cc-hls=<http url>" (a VOD
+playlist it serves on the LAN: the video copied, the sound made stereo AAC),
+the demux filter asks for it when Direct Play is off, and when Direct Play
+fails before it played (in place of the remux). The LOAD names the URL as it
+is with application/x-mpegurl; nothing is served on the httpd host for it.
+Time, seeks, the end and the fallback work as in Direct Play: if the
+playlist fails too, the remux path goes on from the same position. Tried
+once per media. "off" or no option keeps the earlier behaviour. The URL is
+not logged.
+Message-Id: <e29208cd33762ecade4827d6c49e211d4d603972.1796400000.git.build@localhost>
+---
+ modules/stream_out/chromecast/chromecast.h    |  1 +
+ .../stream_out/chromecast/chromecast_common.h |  8 ++
+ .../chromecast/chromecast_communication.cpp   |  8 +-
+ .../stream_out/chromecast/chromecast_ctrl.cpp | 19 ++++-
+ .../chromecast/chromecast_demux.cpp           | 80 +++++++++++++++++--
+ 5 files changed, 103 insertions(+), 13 deletions(-)
+
+diff --git a/modules/stream_out/chromecast/chromecast.h b/modules/stream_out/chromecast/chromecast.h
+index 79d57cc..9b930fd 100644
+--- a/modules/stream_out/chromecast/chromecast.h
++++ b/modules/stream_out/chromecast/chromecast.h
+@@ -349,6 +349,7 @@ private:
+     vlc_tick_t    m_direct_start;   /* where the LOAD starts */
+     vlc_tick_t    m_direct_seek;    /* a seek asked before the media session, or -1 */
+     vlc_tick_t    m_direct_playing_since; /* the first PLAYING of the file, or invalid */
++    std::string   m_direct_external; /* HLS VOD: the app's playlist URL the LOAD names */
+     vlc_tick_t    m_relaunch_after; /* the remux launches the app after it, or invalid (m_lock) */
+     httpd_url_t  *m_direct_url;
+     vlc_mutex_t   m_direct_lock;
+diff --git a/modules/stream_out/chromecast/chromecast_common.h b/modules/stream_out/chromecast/chromecast_common.h
+index 106902a..8cafd49 100644
+--- a/modules/stream_out/chromecast/chromecast_common.h
++++ b/modules/stream_out/chromecast/chromecast_common.h
+@@ -44,6 +44,14 @@ extern "C" {
+  * than a mime type ("off") turns it off; the last option wins. */
+ #define CC_DIRECT_OPTION "pieceplay-cc-direct"
+ 
++/* PiecePlay: HLS VOD. The input item option ":pieceplay-cc-hls=<http url>" names a
++ * VOD playlist the app serves on the LAN for this media (the video copied, the
++ * sound made stereo AAC). When the file cannot go as it is (Direct Play off or
++ * failed), the receiver loads that playlist instead of the remuxed live stream,
++ * so it still knows the length. Anything but an http URL ("off") turns it off. */
++#define CC_HLS_OPTION "pieceplay-cc-hls"
++#define CC_HLS_MIME "application/x-mpegurl"
++
+ #define CC_PACE_ERR        (-2)
+ #define CC_PACE_ERR_RETRY  (-1)
+ #define CC_PACE_OK          (0)
+diff --git a/modules/stream_out/chromecast/chromecast_communication.cpp b/modules/stream_out/chromecast/chromecast_communication.cpp
+index 78a1c50..e161801 100644
+--- a/modules/stream_out/chromecast/chromecast_communication.cpp
++++ b/modules/stream_out/chromecast/chromecast_communication.cpp
+@@ -347,8 +347,12 @@ std::string ChromecastCommunication::GetMedia( const std::string& mime,
+ 
+     std::stringstream chromecast_url;
+     /* PiecePlay: Direct Play serves the source file on its own path */
+-    chromecast_url << "http://" << m_serverIp << ":" << m_serverPort
+-                   << ( path.empty() ? m_serverPath : path );
++    /* PiecePlay: an HLS VOD playlist is the app's own full URL */
++    if( path.compare( 0, 7, "http://" ) == 0 )
++        chromecast_url << path;
++    else
++        chromecast_url << "http://" << m_serverIp << ":" << m_serverPort
++                       << ( path.empty() ? m_serverPath : path );
+ 
+     /* PiecePlay: the stream URL is not logged */
+ 
+diff --git a/modules/stream_out/chromecast/chromecast_ctrl.cpp b/modules/stream_out/chromecast/chromecast_ctrl.cpp
+index 6c6eec9..6f6c40f 100644
+--- a/modules/stream_out/chromecast/chromecast_ctrl.cpp
++++ b/modules/stream_out/chromecast/chromecast_ctrl.cpp
+@@ -439,7 +439,9 @@ void intf_sys_t::tryLoad()
+     if( m_direct )
+         m_last_request_id =
+             m_communication->msgPlayerLoad( m_appTransportId, m_mime, m_meta,
+-                                            getHttpDirectPath(), m_direct_start );
++                                            m_direct_external.empty() ?
++                                            getHttpDirectPath() : m_direct_external,
++                                            m_direct_start );
+     else
+         m_last_request_id =
+             m_communication->msgPlayerLoad( m_appTransportId, m_mime, m_meta );
+@@ -1676,6 +1678,7 @@ bool intf_sys_t::setDirect( const char *psz_uri, const char *psz_mime, vlc_tick_
+         {
+             vlc_mutex_locker locker( &m_lock );
+             m_direct = false;
++            m_direct_external.clear();
+             m_direct_seek = -1;
+             m_direct_playing_since = VLC_TICK_INVALID;
+         }
+@@ -1687,22 +1690,26 @@ bool intf_sys_t::setDirect( const char *psz_uri, const char *psz_mime, vlc_tick_
+         return false;
+     }
+ 
++    /* PiecePlay: HLS VOD: the receiver reads the app's playlist itself; nothing
++     * is served here (the direct path answers 404 without a size) */
++    const bool hls = strcmp( psz_mime, CC_HLS_MIME ) == 0;
++
+     /* The size, for Content-Length and the ranges */
+     uint64_t size = 0;
+-    stream_t *s = vlc_stream_NewURL( m_module, psz_uri );
++    stream_t *s = hls ? NULL : vlc_stream_NewURL( m_module, psz_uri );
+     if( s != NULL )
+     {
+         if( vlc_stream_GetSize( s, &size ) != VLC_SUCCESS )
+             size = 0;
+         vlc_stream_Delete( s );
+     }
+-    if( size == 0 )
++    if( size == 0 && !hls )
+     {
+         msg_Warn( m_module, "direct play: the source has no size" );
+         return false;
+     }
+ 
+-    if( m_direct_url == NULL )
++    if( m_direct_url == NULL && !hls )
+     {
+         m_direct_url = httpd_UrlNew( m_httpd.m_host, getHttpDirectPath().c_str(),
+                                      NULL, NULL );
+@@ -1724,6 +1731,10 @@ bool intf_sys_t::setDirect( const char *psz_uri, const char *psz_mime, vlc_tick_
+     vlc_mutex_locker locker( &m_lock );
+     msg_Dbg( m_module, "direct play: %s", psz_mime );
+     m_direct = true;
++    if( hls )
++        m_direct_external = psz_uri;
++    else
++        m_direct_external.clear();
+     m_direct_start = start > 0 ? start : 0;
+     m_direct_seek = -1;
+     m_direct_playing_since = VLC_TICK_INVALID;
+diff --git a/modules/stream_out/chromecast/chromecast_demux.cpp b/modules/stream_out/chromecast/chromecast_demux.cpp
+index 86888d1..17d9c5d 100644
+--- a/modules/stream_out/chromecast/chromecast_demux.cpp
++++ b/modules/stream_out/chromecast/chromecast_demux.cpp
+@@ -49,6 +49,7 @@ struct demux_cc
+         ,p_renderer(renderer)
+         ,m_enabled( true )
+         ,m_direct( false )
++        ,m_hls_tried( false )
+         ,m_direct_time( 0 )
+         ,m_direct_buffering( false )
+     {
+@@ -167,30 +168,75 @@ struct demux_cc
+ 
+     /* PiecePlay: Direct Play when the app marked the media (CC_DIRECT_OPTION) and
+      * the source is a seekable mp4 or mkv file or http stream with a length */
+-    char *getDirectMime()
++    /* The value of the input item option psz_name (the last one wins), or NULL */
++    char *getOption( const char *psz_name )
+     {
+         input_item_t *p_item = p_demux->p_next->p_input ?
+                                input_GetItem( p_demux->p_next->p_input ) : NULL;
+         if( p_item == NULL )
+             return NULL;
+ 
+-        const size_t i_name = strlen( CC_DIRECT_OPTION );
+-        char *psz_mime = NULL;
++        const size_t i_name = strlen( psz_name );
++        char *psz_value = NULL;
+         vlc_mutex_lock( &p_item->lock );
+         for( int i = 0; i < p_item->i_options; ++i )
+         {
+             const char *psz_opt = p_item->ppsz_options[i];
+             while( *psz_opt == ':' )
+                 psz_opt++;
+-            if( strncmp( psz_opt, CC_DIRECT_OPTION, i_name ) == 0
++            if( strncmp( psz_opt, psz_name, i_name ) == 0
+              && psz_opt[i_name] == '=' )
+             {
+-                free( psz_mime );
+-                psz_mime = strdup( psz_opt + i_name + 1 );
++                free( psz_value );
++                psz_value = strdup( psz_opt + i_name + 1 );
+             }
+         }
+         vlc_mutex_unlock( &p_item->lock );
++        return psz_value;
++    }
++
++    /* PiecePlay: the app's HLS VOD playlist URL (CC_HLS_OPTION), or NULL. Never
++     * logged (it holds the app's token). */
++    char *getHlsUrl()
++    {
++        char *psz_url = getOption( CC_HLS_OPTION );
++        if( psz_url != NULL && strncmp( psz_url, "http://", 7 ) )
++        {
++            free( psz_url ); /* "off" */
++            psz_url = NULL;
++        }
++        return psz_url;
++    }
+ 
++    /* PiecePlay: the receiver loads the app's HLS VOD playlist from start: once
++     * per media (m_hls_tried), when the file cannot go as it is */
++    bool startHls( vlc_tick_t start )
++    {
++        if( m_hls_tried )
++            return false;
++        m_hls_tried = true;
++        char *psz_url = getHlsUrl();
++        if( psz_url == NULL )
++            return false;
++        if( m_length > 0 )
++            m_direct = p_renderer->pf_set_direct( p_renderer->p_opaque, psz_url,
++                                                  CC_HLS_MIME, start );
++        if( m_direct )
++        {
++            m_direct_time = start;
++            m_last_time = start;
++            m_last_pos = -1.0f;
++            m_direct_buffering = true;
++        }
++        msg_Dbg( p_demux, "Chromecast HLS: %s", m_direct ? "on"
++                 : m_length > 0 ? "refused" : "no length" );
++        free( psz_url );
++        return m_direct;
++    }
++
++    char *getDirectMime()
++    {
++        char *psz_mime = getOption( CC_DIRECT_OPTION );
+         if( psz_mime != NULL && strncmp( psz_mime, "video/", 6 )
+                              && strncmp( psz_mime, "audio/", 6 ) )
+         {
+@@ -228,6 +274,7 @@ struct demux_cc
+     void initDirect()
+     {
+         m_direct = false;
++        m_hls_tried = false;
+         /* Each reason is logged (never the source URL): a media the app marked
+          * that still goes the remux way says why */
+         const char *psz_off = NULL;
+@@ -279,14 +326,32 @@ struct demux_cc
+                  m_direct ? "on" : "off", psz_off ? psz_off : psz_mime, psz_module );
+         free( psz_uri );
+         free( psz_mime );
++
++        /* The file cannot go as it is: the app's HLS VOD playlist, if any */
++        if( !m_direct )
++        {
++            vlc_tick_t start;
++            if( demux_Control( p_demux->p_next, DEMUX_GET_TIME, &start ) != VLC_SUCCESS
++             || start < 0 )
++                start = 0;
++            if( m_length > 0 && start > m_length )
++                start = m_length;
++            startHls( start );
++        }
+     }
+ 
+     /* The receiver could not play the file: remux from where it was */
+     void leaveDirect()
+     {
+-        msg_Warn( p_demux, "Chromecast direct play failed, remuxing" );
+         const vlc_tick_t time = m_direct_time;
+         m_direct = false;
++        /* The file failed: the HLS VOD playlist next, if the app gave one */
++        if( startHls( time ) )
++        {
++            msg_Warn( p_demux, "Chromecast direct play failed, loading HLS" );
++            return;
++        }
++        msg_Warn( p_demux, "Chromecast direct play failed, remuxing" );
+         p_renderer->pf_set_direct( p_renderer->p_opaque, NULL, NULL, 0 );
+         resetTimes();
+         seekBack( time, -1.0 );
+@@ -686,6 +751,7 @@ protected:
+     bool          m_enabled;
+     bool          m_demux_eof;
+     bool          m_direct;      /* PiecePlay: the receiver reads the source file */
++    bool          m_hls_tried;   /* the HLS VOD playlist was tried for this media */
+     vlc_tick_t    m_direct_time; /* the receiver's last known time */
+     bool          m_direct_buffering; /* the es_out waits for data that never comes */
+     double        m_start_pos;
