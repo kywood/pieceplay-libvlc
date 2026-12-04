@@ -11,7 +11,7 @@ GPL 구성요소를 뺀 LibVLC for Android 빌드와 그 소스다. PiecePlay �
 |---|---|---|
 | libvlcjni (Java/JNI 바인딩, 빌드 스크립트) | https://code.videolan.org/videolan/libvlcjni | 브랜치 `libvlcjni-3.x`, 커밋 `81bb02b` ("Bump vlc 3 version", Maven `org.videolan.android:libvlc-all:3.7.5`에 해당) |
 | VLC | https://code.videolan.org/videolan/vlc | 브랜치 `3.0.x`, 커밋 `ac6c2a405d652b5576128ceb9fec2c342f0e83ec` |
-| VLC 패치 | 이 저장소 `libvlc/patches/0001`~`0024`, `0026`, `0028`, `0029`, `0030` | `0001`~`0020`은 libvlcjni 원본 그대로, `0021`(재현 빌드)·`0022`(FFmpeg aarch64 GPL 파일 제외)·`0023`(mp4 단일 트랙 미리 읽기)·`0024`(Chromecast 길이·볼륨)·`0026`(Chromecast 로그에서 URL·제목 제외)·`0028`(Chromecast 실행 취소 시 1회 재시도)·`0029`(Chromecast Direct Play)·`0030`(Chromecast HLS VOD)는 이 저장소에서 더한 것. 시험용 `libvlc/patches-test/`는 정식 빌드에 적용하지 않는다. `buildsystem/get-vlc.sh`가 `git am`으로 적용한다 |
+| VLC 패치 | 이 저장소 `libvlc/patches/0001`~`0024`, `0026`, `0028`, `0029`, `0030` | `0001`~`0020`은 libvlcjni 원본 그대로, `0021`(재현 빌드)·`0022`(FFmpeg aarch64 GPL 파일 제외)·`0023`(mp4 단일 트랙 미리 읽기)·`0024`(Chromecast 길이·볼륨)·`0026`(Chromecast 로그에서 URL·제목 제외)·`0028`(Chromecast 실행 취소 시 1회 재시도)·`0029`(Chromecast Direct Play)·`0030`(Chromecast HLS VOD, 자막 같은 보조 입력은 LOAD하지 않음)는 이 저장소에서 더한 것. 시험용 `libvlc/patches-test/`는 정식 빌드에 적용하지 않는다. `buildsystem/get-vlc.sh`가 `git am`으로 적용한다 |
 | contrib(외부 라이브러리) | VLC `contrib/src/*` 규칙이 받는 각 프로젝트의 원본 tarball | `make fetch`가 받는다. 체크섬은 VLC `contrib/src/*/SHA512SUMS` |
 
 이 저장소의 `main`은 libvlcjni 원본 이력 위에 아래 패치 커밋만 더한 것이다(`git log 81bb02b..main`).
