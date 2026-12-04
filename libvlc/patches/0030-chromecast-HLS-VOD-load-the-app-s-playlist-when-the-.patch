@@ -1,5 +1,5 @@
-From 53b0acf60150140c734700089bf622993afa386b Mon Sep 17 00:00:00 2001
-Message-Id: <53b0acf60150140c734700089bf622993afa386b.1796400000.git.build@localhost>
+From e5421f2b384b5b0893e463c03ce101cd8624b06c Mon Sep 17 00:00:00 2001
+Message-Id: <e5421f2b384b5b0893e463c03ce101cd8624b06c.1796400000.git.build@localhost>
 From: PiecePlay LibVLC build <build@localhost>
 Date: Sat, 4 Jul 2026 16:12:55 +0000
 Subject: [PATCH] chromecast: HLS VOD: load the app's playlist when the file
@@ -24,14 +24,18 @@ slave (a subtitle or audio file) has its own time and length, and its LOAD
 from 0 replaced the main one (a resumed video started at 0 on the TV, with
 the subtitles' length as the duration). Its meta is not handed on either,
 and the same playlist asked again keeps the LOAD that was sent.
-Message-Id: <53b0acf60150140c734700089bf622993afa386b.1796400000.git.build@localhost>
+
+A subtitle demux is never the media (the item may not list its slaves
+yet when the first one opens), and the playlist is only ever asked from an
+mp4 or mkv demux.
+Message-Id: <e5421f2b384b5b0893e463c03ce101cd8624b06c.1796400000.git.build@localhost>
 ---
  modules/stream_out/chromecast/chromecast.h    |   1 +
- .../stream_out/chromecast/chromecast_common.h |   8 ++
+ .../stream_out/chromecast/chromecast_common.h |   8 +
  .../chromecast/chromecast_communication.cpp   |   8 +-
  .../stream_out/chromecast/chromecast_ctrl.cpp |  29 +++-
- .../chromecast/chromecast_demux.cpp           | 126 ++++++++++++++++--
- 5 files changed, 157 insertions(+), 15 deletions(-)
+ .../chromecast/chromecast_demux.cpp           | 137 ++++++++++++++++--
+ 5 files changed, 168 insertions(+), 15 deletions(-)
 
 diff --git a/modules/stream_out/chromecast/chromecast.h b/modules/stream_out/chromecast/chromecast.h
 index 79d57cc..9b930fd 100644
@@ -158,7 +162,7 @@ index 6c6eec9..1c21310 100644
      m_direct_seek = -1;
      m_direct_playing_since = VLC_TICK_INVALID;
 diff --git a/modules/stream_out/chromecast/chromecast_demux.cpp b/modules/stream_out/chromecast/chromecast_demux.cpp
-index 86888d1..eac8744 100644
+index 86888d1..658c792 100644
 --- a/modules/stream_out/chromecast/chromecast_demux.cpp
 +++ b/modules/stream_out/chromecast/chromecast_demux.cpp
 @@ -30,6 +30,7 @@
@@ -190,7 +194,7 @@ index 86888d1..eac8744 100644
          {
              input_item_t *p_item = p_demux->p_next->p_input ?
                                     input_GetItem( p_demux->p_next->p_input ) : NULL;
-@@ -167,30 +171,75 @@ struct demux_cc
+@@ -167,30 +171,80 @@ struct demux_cc
  
      /* PiecePlay: Direct Play when the app marked the media (CC_DIRECT_OPTION) and
       * the source is a seekable mp4 or mkv file or http stream with a length */
@@ -226,7 +230,7 @@ index 86888d1..eac8744 100644
          vlc_mutex_unlock( &p_item->lock );
 +        return psz_value;
 +    }
- 
++
 +    /* PiecePlay: the app's HLS VOD playlist URL (CC_HLS_OPTION), or NULL. Never
 +     * logged (it holds the app's token). */
 +    char *getHlsUrl()
@@ -239,7 +243,7 @@ index 86888d1..eac8744 100644
 +        }
 +        return psz_url;
 +    }
-+
+ 
 +    /* PiecePlay: the receiver loads the app's HLS VOD playlist from start: once
 +     * per media (m_hls_tried), when the file cannot go as it is */
 +    bool startHls( vlc_tick_t start )
@@ -247,6 +251,11 @@ index 86888d1..eac8744 100644
 +        if( m_hls_tried )
 +            return false;
 +        m_hls_tried = true;
++        /* The playlist is cut from an mp4 or mkv file: never for another demux */
++        const char *psz_module = p_demux->p_next->p_module ?
++                                 module_get_object( p_demux->p_next->p_module ) : "";
++        if( strcmp( psz_module, "mp4" ) && strcmp( psz_module, "mkv" ) )
++            return false;
 +        char *psz_url = getHlsUrl();
 +        if( psz_url == NULL )
 +            return false;
@@ -272,7 +281,7 @@ index 86888d1..eac8744 100644
          if( psz_mime != NULL && strncmp( psz_mime, "video/", 6 )
                               && strncmp( psz_mime, "audio/", 6 ) )
          {
-@@ -225,9 +274,49 @@ struct demux_cc
+@@ -225,9 +279,55 @@ struct demux_cc
          return b_surround;
      }
  
@@ -285,6 +294,12 @@ index 86888d1..eac8744 100644
 +    {
 +        input_item_t *p_item = p_demux->p_next->p_input ?
 +                               input_GetItem( p_demux->p_next->p_input ) : NULL;
++        /* A subtitle file is never the media (the item's slaves may not be
++         * listed yet when the first one opens) */
++        const char *psz_module = p_demux->p_next->p_module ?
++                                 module_get_object( p_demux->p_next->p_module ) : "";
++        if( strcmp( psz_module, "subtitle" ) == 0 )
++            return false;
 +        const char *psz_location = p_demux->p_next->psz_location;
 +        if( p_item == NULL || psz_location == NULL )
 +            return true;
@@ -322,7 +337,7 @@ index 86888d1..eac8744 100644
          /* Each reason is logged (never the source URL): a media the app marked
           * that still goes the remux way says why */
          const char *psz_off = NULL;
-@@ -279,14 +368,32 @@ struct demux_cc
+@@ -279,14 +379,32 @@ struct demux_cc
                   m_direct ? "on" : "off", psz_off ? psz_off : psz_mime, psz_module );
          free( psz_uri );
          free( psz_mime );
@@ -356,7 +371,7 @@ index 86888d1..eac8744 100644
          p_renderer->pf_set_direct( p_renderer->p_opaque, NULL, NULL, 0 );
          resetTimes();
          seekBack( time, -1.0 );
-@@ -686,6 +793,7 @@ protected:
+@@ -686,6 +804,7 @@ protected:
      bool          m_enabled;
      bool          m_demux_eof;
      bool          m_direct;      /* PiecePlay: the receiver reads the source file */
