@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Fail when a GPL-only source file was linked into a shared library.
 
-usage: python3 -I buildsystem/pieceplay-gpl-sources.py [--map OLD=NEW] <unstripped .so> [<report.tsv>]
+usage: python3 -I buildsystem/pieceplay-gpl-sources.py [--allow-lgpl3] [--map OLD=NEW] <unstripped .so> [<report.tsv>]
+
+--allow-lgpl3 lets lgpl3-option files pass (--license t, GnuTLS); without it they fail like GPL
+files, so the LGPLv2.1 profile (a) never accepts LGPLv3 code.
 
 --map rewrites the path prefix recorded at build time (for example /work=/home/me/checkout when the
 library was built in the Docker container and is checked on the host).
@@ -16,6 +19,8 @@ first 6000 bytes are read and classified:
              Apache License), e.g. Mbed TLS "Apache-2.0 OR GPL-2.0-or-later"
   mixed      a GPL grant sentence together with an LGPL grant sentence (needs a person)
   exception  GPL text with a linking exception (Bison parser skeleton, GCC runtime)
+  lgpl3-option  the "LGPLv3 or GPLv2" dual licence of GNU MP, GNU Nettle or gnulib, matched by
+             its exact grant sentence (LGPL3_OPTION); passes only with --allow-lgpl3
   other      no GPL text, or an LGPL grant with the GPL only named in the boilerplate
 
 Both licences are recognised by their grant sentence ("terms of the GNU General Public License",
@@ -62,6 +67,24 @@ KNOWN_GPL = (
     "/ffmpeg/libavcodec/aarch64/ac3dsp_neon.S",            # FFmpeg 8.1.2 header: GPL-2.0-or-later
     "/ffmpeg/libavutil/aarch64/crc.S",                     # FFmpeg 8.1.2 header: GPL-2.0-or-later
 )
+
+# "LGPLv3 or GPLv2" dual licences, used under the LGPLv3 (--license t, GnuTLS). Only the exact
+# grant sentences of these projects match (after FOLD), so a GPL-only header can never match:
+# - GNU MP and GNU Nettle (also copied into gnutls lib/nettle/): "under the terms of either:
+#   * the GNU Lesser General Public License ... either version 3 ... or * the GNU General Public
+#   License ... either version 2 ..."
+# - gnulib / libunistring (gnutls lib/unistring/): "under either - the terms of the GNU Lesser
+#   General Public License ..., either version 3, ... or - the terms of the GNU General Public
+#   License ... either version 2, ..."
+LGPL3_OPTION = re.compile(
+    rb"terms of either: the GNU Lesser General Public License as published by the Free Software "
+    rb"Foundation either version 3 of the License, or \(at your option\) any later version\. or the "
+    rb"GNU General Public License as published by the Free Software Foundation either version 2 of "
+    rb"the License, or \(at your option\) any later version\.|"
+    rb"under either - the terms of the GNU Lesser General Public License as published by the Free "
+    rb"Software Foundation, either version 3, or \(at your option\) any later version, or - the terms "
+    rb"of the GNU General Public License as published by the Free Software Foundation either version "
+    rb"2, or \(at your option\) any later version")
 
 # GPL text with a linking exception that lets the output be distributed under other terms
 # (Bison parser skeleton, GCC runtime library). Allowed, and listed.
@@ -117,6 +140,8 @@ def classify(path):
     gpl, grant, lgpl = GPL.search(head), GPL_GRANT.search(head), LGPL.search(head)
     if not gpl:
         return "other"
+    if LGPL3_OPTION.search(head):
+        return "lgpl3-option"
     if EXCEPTION.search(head):
         return "exception"
     if grant and lgpl:
@@ -128,12 +153,36 @@ def classify(path):
     return "dual" if ALTERNATIVE.search(head) else "gpl"
 
 
+# GnuTLS assembly generated from OpenSSL CRYPTOGAMS (Andy Polyakov): BSD-3-Clause, "ALTERNATIVELY"
+# the GPL. Used under the BSD-3-Clause (like rndjent.c and keccak-amd64-avx512.S above). Allowed only
+# inside gnutls lib/accelerated/ and only with the exact CRYPTOGAMS licence text (after FOLD); the
+# x86 and x86_64 builds link lib/accelerated/x86/elf/*.s (aesni, ghash, padlock, sha*-ssse3).
+CRYPTOGAMS_DIR = "/gnutls/lib/accelerated/"
+CRYPTOGAMS_BSD = re.compile(
+    rb"Andy Polyakov <appro@openssl\.org> All rights reserved\. Redistribution and use in source and "
+    rb"binary forms, with or without modification, are permitted provided that the following "
+    rb"conditions are met: .*ALTERNATIVELY, provided that this notice is retained in full, this product "
+    rb"may be distributed under the terms of the GNU General Public License \(GPL\), in which case the "
+    rb"provisions of the GPL apply INSTEAD OF those given above\.", re.S)
+
+
+def cryptogams_bsd(path):
+    if CRYPTOGAMS_DIR not in path:
+        return False
+    with open(path, "rb") as fh:
+        return bool(CRYPTOGAMS_BSD.search(FOLD.sub(b" ", fh.read(6000))))
+
+
 def allowed(kind, path):
+    if kind == "dual" and cryptogams_bsd(path):
+        return True
     return any(path.endswith(suffix) for suffix in ALLOWED.get(kind, {}))
 
 
 def main(argv):
     args = list(argv[1:])
+    allow_lgpl3 = "--allow-lgpl3" in args
+    args = [a for a in args if a != "--allow-lgpl3"]
     mapping = None
     if len(args) >= 2 and args[0] == "--map":
         old, new = args[1].split("=", 1)
@@ -149,7 +198,7 @@ def main(argv):
             return mapping[1] + path[len(mapping[0]):]
         return path
 
-    found = {"gpl": [], "dual": [], "mixed": [], "exception": [], "other": [], "missing": []}
+    found = {"gpl": [], "dual": [], "mixed": [], "exception": [], "lgpl3-option": [], "other": [], "missing": []}
     for unit in units:
         path = remap(unit)
         if not os.path.isfile(path):
@@ -168,11 +217,14 @@ def main(argv):
                 for f in files:
                     fh.write(f"{kind}\t{f}\n")
     failed = [("GPL source linked", f) for f in found["gpl"]]
+    if not allow_lgpl3:
+        failed += [("LGPLv3-or-GPLv2 source without --allow-lgpl3", f) for f in found["lgpl3-option"]]
     for kind in ("dual", "mixed"):
         failed += [(f"{kind} source not in the allowed list", f) for f in found[kind] if not allowed(kind, f)]
     print(f"GPL source check: {so}: {len(units)} compilation units, {len(found['other'])} non-GPL, "
           f"{len(found['dual'])} dual-licensed, {len(found['mixed'])} mixed, "
-          f"{len(found['exception'])} GPL with exception, {len(found['missing'])} not on disk, "
+          f"{len(found['exception'])} GPL with exception, "
+          f"{len(found['lgpl3-option'])} LGPLv3-or-GPLv2 used as LGPLv3, {len(found['missing'])} not on disk, "
           f"{len(found['gpl'])} GPL")
     for kind in ("dual", "mixed", "exception"):
         for f in found[kind]:

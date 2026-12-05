@@ -14,12 +14,16 @@
 # When ./vlc is missing (a fresh checkout, as in the Actions package job),
 # get-vlc.sh clones it first: the AAR takes assets/hrtfs/ from it and
 # records its commit as build_vlc_revision.
+#
+# PIECEPLAY_AAR_ABIS limits the ABIs that must be present (default: all four),
+# for a local test AAR with fewer ABIs. Releases always use the default.
 set -e
 
 SRC_DIR="$(cd "$(dirname "$0")/.."; pwd -P)"
 IMAGE=registry.videolan.org/vlc-debian-android:20260611225331
+PIECEPLAY_AAR_ABIS=${PIECEPLAY_AAR_ABIS:-"arm64-v8a armeabi-v7a x86 x86_64"}
 
-for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+for abi in $PIECEPLAY_AAR_ABIS; do
     for so in libvlc.so libvlcjni.so libc++_shared.so; do
         [ -f "$SRC_DIR/libvlc/jni/libs/$abi/$so" ] || { echo "missing libvlc/jni/libs/$abi/$so"; exit 1; }
     done
@@ -36,6 +40,7 @@ docker run --rm \
     --hostname pieceplay-build \
     -e HOME=/tmp \
     -e SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
+    -e PIECEPLAY_TEST_PATCHES="${PIECEPLAY_TEST_PATCHES:-}" \
     -e GIT_COMMITTER_DATE="@$SOURCE_DATE_EPOCH +0000" \
     -e GIT_AUTHOR_NAME="PiecePlay LibVLC build" \
     -e GIT_AUTHOR_EMAIL="build@localhost" \

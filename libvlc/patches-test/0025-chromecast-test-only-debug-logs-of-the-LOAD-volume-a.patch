@@ -1,0 +1,113 @@
+From e843317d728708a97a3aa909e3cba029b13ab1cd Mon Sep 17 00:00:00 2001
+Message-Id: <e843317d728708a97a3aa909e3cba029b13ab1cd.1796235427.git.build@localhost>
+From: PiecePlay LibVLC build <build@localhost>
+Date: Sat, 4 Jul 2026 16:12:55 +0000
+Subject: [PATCH] chromecast: test-only debug logs of the LOAD, volume and
+ status messages
+
+PiecePlay test build only; drop this patch for a release.
+
+msg_Dbg lines prefixed "pieceplay-cc:" with numbers and states only, no
+contentId URL, title or device name:
+- sent: LOAD (streamType, duration in ms or -1, whether metadata is set),
+  SET_VOLUME (level, muted), PLAY, PAUSE. VLC 3 sends no SEEK: a seek
+  restarts the stream from the new position.
+- received: MEDIA_STATUS (playerState, idleReason, currentTime,
+  media.duration), RECEIVER_STATUS (volume.level, muted), -1 when a field is
+  absent, and LAUNCH_ERROR (reason, whether the launch is retried).
+Message-Id: <e843317d728708a97a3aa909e3cba029b13ab1cd.1796235427.git.build@localhost>
+---
+ .../chromecast/chromecast_communication.cpp   |  8 +++++++
+ .../stream_out/chromecast/chromecast_ctrl.cpp | 22 +++++++++++++++++++
+ 2 files changed, 30 insertions(+)
+
+diff --git a/modules/stream_out/chromecast/chromecast_communication.cpp b/modules/stream_out/chromecast/chromecast_communication.cpp
+index d3146323f7..04af401ba4 100644
+--- a/modules/stream_out/chromecast/chromecast_communication.cpp
++++ b/modules/stream_out/chromecast/chromecast_communication.cpp
+@@ -363,6 +363,10 @@ std::string ChromecastCommunication::GetMedia( const std::string& mime,
+         ss << ",\"duration\":" << duration_ms / 1000 << "."
+            << std::setfill('0') << std::setw(3) << duration_ms % 1000;
+ 
++    /* PiecePlay test log: numbers and states only (no URL, no title) */
++    msg_Dbg( m_module, "pieceplay-cc: send LOAD streamType=BUFFERED duration_ms=%lld metadata=%s",
++             duration_ms > 0 ? duration_ms : -1LL, title.empty() ? "no" : "yes" );
++
+     return ss.str();
+ }
+ 
+@@ -386,6 +390,7 @@ unsigned ChromecastCommunication::msgPlayerPlay( const std::string& destinationI
+     unsigned id = getNextRequestId();
+ 
+     std::stringstream ss;
++    msg_Dbg( m_module, "pieceplay-cc: send PLAY" ); /* PiecePlay test log */
+     ss << "{\"type\":\"PLAY\","
+        <<  "\"mediaSessionId\":" << mediaSessionId << ","
+        <<  "\"requestId\":" << id
+@@ -414,6 +419,7 @@ unsigned ChromecastCommunication::msgPlayerPause( const std::string& destination
+     unsigned id = getNextRequestId();
+ 
+     std::stringstream ss;
++    msg_Dbg( m_module, "pieceplay-cc: send PAUSE" ); /* PiecePlay test log */
+     ss << "{\"type\":\"PAUSE\","
+        <<  "\"mediaSessionId\":" << mediaSessionId << ","
+        <<  "\"requestId\":" << id
+@@ -431,6 +437,8 @@ unsigned ChromecastCommunication::msgPlayerSetVolume( const std::string& destina
+         return VLC_EGENERIC;
+ 
+     std::stringstream ss;
++    /* PiecePlay test log */
++    msg_Dbg( m_module, "pieceplay-cc: send SET_VOLUME level=%.3f muted=%d", f_volume, b_mute ? 1 : 0 );
+     ss << "{\"type\":\"SET_VOLUME\","
+        <<  "\"volume\":{\"level\":" << f_volume << ",\"muted\":" << ( b_mute ? "true" : "false" ) << "},"
+        <<  "\"mediaSessionId\":" << mediaSessionId << ","
+diff --git a/modules/stream_out/chromecast/chromecast_ctrl.cpp b/modules/stream_out/chromecast/chromecast_ctrl.cpp
+index 76002bb5bf..bd7fc5d92d 100644
+--- a/modules/stream_out/chromecast/chromecast_ctrl.cpp
++++ b/modules/stream_out/chromecast/chromecast_ctrl.cpp
+@@ -742,6 +742,14 @@ bool intf_sys_t::processReceiverMessage( const castchannel::CastMessage& msg )
+     bool ret = true;
+     if (type == "RECEIVER_STATUS")
+     {
++        /* PiecePlay test log: numbers and states only (-1 when absent) */
++        {
++            const json_value &vol = (*p_data)["status"]["volume"];
++            msg_Dbg( m_module, "pieceplay-cc: recv RECEIVER_STATUS volume.level=%.3f muted=%d",
++                     vol["level"].type == json_none ? -1.0 : (double) vol["level"],
++                     vol["muted"].type == json_boolean ? (bool) vol["muted"] : -1 );
++        }
++
+         json_value applications = (*p_data)["status"]["applications"];
+         const json_value *p_app = NULL;
+ 
+@@ -832,6 +840,9 @@ bool intf_sys_t::processReceiverMessage( const castchannel::CastMessage& msg )
+             vlc_mutex_locker locker(&m_lock);
+             b_retry = !m_launch_retried && m_state == Launching
+                    && strcmp( (const char *)reason, "CANCELLED" ) == 0;
++            /* PiecePlay test log: reason (a receiver status word) and the retry decision */
++            msg_Dbg( m_module, "pieceplay-cc: recv LAUNCH_ERROR reason=%s retry=%d",
++                     (const char *)reason, b_retry ? 1 : 0 );
+             if( b_retry )
+                 m_launch_retried = true;
+             else
+@@ -888,6 +899,17 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
+                 status[0]["playerState"].operator const char *(),
+                 sessionId );
+ 
++        /* PiecePlay test log: numbers and states only (-1 when absent) */
++        {
++            const json_value &cur = status[0]["currentTime"];
++            const json_value &dur = status[0]["media"]["duration"];
++            msg_Dbg( m_module, "pieceplay-cc: recv MEDIA_STATUS playerState=%s idleReason=%s currentTime=%.3f duration=%.3f",
++                     newPlayerState.empty() ? "-" : newPlayerState.c_str(),
++                     idleReason.empty() ? "-" : idleReason.c_str(),
++                     cur.type == json_none ? -1.0 : (double) cur,
++                     dur.type == json_none ? -1.0 : (double) dur );
++        }
++
+         if (sessionId != 0 && m_mediaSessionId != 0 && m_mediaSessionId != sessionId)
+         {
+             msg_Warn( m_module, "Ignoring message for a different media session");
+-- 
+2.56.1.windows.1
+
