@@ -8,6 +8,8 @@ The TV stayed on the last frame after the sender went away: the close sent
 only CONNECTION CLOSE, and from an interrupted input thread even that failed
 (EINTR). Send media STOP and receiver STOP before CLOSE, under a fresh
 interrupt context limited to one second.
+
+Message-Id: <141d699b2d0f12ff1445db2d2a400c55756129b9.1796400000.git.build@localhost>
 ---
  modules/stream_out/chromecast/chromecast.h    |  5 ++
  .../chromecast/chromecast_communication.cpp   | 12 ++++
