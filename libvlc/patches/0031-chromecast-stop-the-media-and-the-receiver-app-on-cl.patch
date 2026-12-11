@@ -1,0 +1,211 @@
+From 141d699b2d0f12ff1445db2d2a400c55756129b9 Mon Sep 17 00:00:00 2001
+Message-Id: <141d699b2d0f12ff1445db2d2a400c55756129b9.1796400000.git.build@localhost>
+From: PiecePlay LibVLC build <build@localhost>
+Date: Sat, 4 Jul 2026 16:12:55 +0000
+Subject: [PATCH] chromecast: stop the media and the receiver app on close
+
+The TV stayed on the last frame after the sender went away: the close sent
+only CONNECTION CLOSE, and from an interrupted input thread even that failed
+(EINTR). Send media STOP and receiver STOP before CLOSE, under a fresh
+interrupt context limited to one second.
+
+Message-Id: <141d699b2d0f12ff1445db2d2a400c55756129b9.1796400000.git.build@localhost>
+---
+ modules/stream_out/chromecast/chromecast.h    |  5 ++
+ .../chromecast/chromecast_communication.cpp   | 12 ++++
+ .../stream_out/chromecast/chromecast_ctrl.cpp | 56 +++++++++++++++++++
+ 3 files changed, 73 insertions(+)
+
+diff --git a/modules/stream_out/chromecast/chromecast.h b/modules/stream_out/chromecast/chromecast.h
+index 9b930fd..4550d4a 100644
+--- a/modules/stream_out/chromecast/chromecast.h
++++ b/modules/stream_out/chromecast/chromecast.h
+@@ -119,6 +119,8 @@ public:
+     unsigned msgReceiverLaunchApp();
+     unsigned msgReceiverGetStatus();
+     unsigned msgReceiverClose(const std::string& destinationId);
++    /* PiecePlay: ends the receiver app, the TV goes back to its own screen */
++    unsigned msgReceiverStop(const std::string& sessionId);
+     unsigned msgAuth();
+     /* PiecePlay: path is the served path (empty: the remuxed stream), start the
+      * position to start from (Direct Play, negative: none) */
+@@ -277,6 +279,9 @@ private:
+     std::string    m_device_name;
+ 
+     std::string m_appTransportId;
++    /* PiecePlay: the receiver app's session, for its STOP on close */
++    std::string m_appSessionId;
++    void appSessionFrom( const char *id );
+     unsigned m_last_request_id;
+     int64_t m_mediaSessionId;
+ 
+diff --git a/modules/stream_out/chromecast/chromecast_communication.cpp b/modules/stream_out/chromecast/chromecast_communication.cpp
+index e161801..8b806aa 100644
+--- a/modules/stream_out/chromecast/chromecast_communication.cpp
++++ b/modules/stream_out/chromecast/chromecast_communication.cpp
+@@ -226,6 +226,18 @@ unsigned ChromecastCommunication::msgReceiverClose( const std::string& destinati
+            == VLC_SUCCESS ? 1 : kInvalidId;
+ }
+ 
++unsigned ChromecastCommunication::msgReceiverStop( const std::string& sessionId )
++{
++    unsigned id = getNextReceiverRequestId();
++    std::stringstream ss;
++    ss << "{\"type\":\"STOP\","
++       <<  "\"sessionId\":\"" << sessionId << "\","
++       <<  "\"requestId\":" << id << "}";
++
++    return buildMessage( NAMESPACE_RECEIVER, ss.str(), DEFAULT_CHOMECAST_RECEIVER )
++           == VLC_SUCCESS ? id : kInvalidId;
++}
++
+ unsigned ChromecastCommunication::msgReceiverGetStatus()
+ {
+     unsigned id = getNextReceiverRequestId();
+diff --git a/modules/stream_out/chromecast/chromecast_ctrl.cpp b/modules/stream_out/chromecast/chromecast_ctrl.cpp
+index 1c21310..3b63e1b 100644
+--- a/modules/stream_out/chromecast/chromecast_ctrl.cpp
++++ b/modules/stream_out/chromecast/chromecast_ctrl.cpp
+@@ -204,6 +204,29 @@ intf_sys_t::intf_sys_t(vlc_object_t * const p_this, int port, std::string device
+     }
+ }
+ 
++/* PiecePlay: the close messages' time limit */
++static void close_timeout( void *ctx )
++{
++    vlc_interrupt_kill( static_cast<vlc_interrupt_t *>( ctx ) );
++}
++
++/* PiecePlay: puts the closing thread's own interrupt context back */
++static void closeContextEnd( vlc_interrupt_t *ctx, vlc_interrupt_t *outer,
++                             vlc_timer_t *timer )
++{
++    if( ctx == NULL )
++        return;
++    if( timer != NULL )
++        vlc_timer_destroy( *timer );
++    vlc_interrupt_set( outer );
++    vlc_interrupt_destroy( ctx );
++}
++
++void intf_sys_t::appSessionFrom( const char *id )
++{
++    m_appSessionId = id != NULL ? id : "";
++}
++
+ intf_sys_t::~intf_sys_t()
+ {
+     if( m_player != NULL )
+@@ -214,6 +237,18 @@ intf_sys_t::~intf_sys_t()
+ 
+     var_Destroy( m_module->obj.parent->obj.parent, CC_SHARED_VAR_NAME );
+ 
++    /* PiecePlay: the closing thread is often an input thread that was just
++     * interrupted, and a write there fails at once (EINTR): send the close
++     * messages under a fresh interrupt context, killed after a second so a
++     * gone receiver cannot hold the close */
++    vlc_interrupt_t *close_ctx = vlc_interrupt_create();
++    vlc_interrupt_t *outer_ctx = close_ctx ? vlc_interrupt_set( close_ctx ) : NULL;
++    vlc_timer_t close_timer;
++    bool close_timed = close_ctx != NULL
++        && vlc_timer_create( &close_timer, close_timeout, close_ctx ) == 0;
++    if( close_timed )
++        vlc_timer_schedule( close_timer, false, CLOCK_FREQ, 0 );
++
+     vlc_mutex_lock(&m_lock);
+     if( m_communication )
+     {
+@@ -226,6 +261,14 @@ intf_sys_t::~intf_sys_t()
+         case Paused:
+         case Stopping:
+         case Stopped:
++            /* PiecePlay: stop the media and end the receiver app first, or
++             * the TV stays on the last frame after the sender is gone */
++            msg_Dbg( m_module, "close: stop media %d app %d",
++                     m_mediaSessionId != 0, !m_appSessionId.empty() );
++            if( m_mediaSessionId != 0 )
++                m_communication->msgPlayerStop( m_appTransportId, m_mediaSessionId );
++            if( !m_appSessionId.empty() )
++                m_communication->msgReceiverStop( m_appSessionId );
+             // Generate the close messages.
+             m_communication->msgReceiverClose( m_appTransportId );
+             /* fallthrough */
+@@ -239,13 +282,19 @@ intf_sys_t::~intf_sys_t()
+         }
+ 
+         vlc_mutex_unlock(&m_lock);
++        closeContextEnd( close_ctx, outer_ctx, close_timed ? &close_timer : NULL );
++        close_ctx = NULL;
++
+         vlc_interrupt_kill( m_ctl_thread_interrupt );
+         vlc_join(m_chromecastThread, NULL);
+ 
+         delete m_communication;
+     }
+     else
++    {
+         vlc_mutex_unlock(&m_lock);
++        closeContextEnd( close_ctx, outer_ctx, close_timed ? &close_timer : NULL );
++    }
+ 
+     vlc_interrupt_destroy( m_ctl_thread_interrupt );
+ 
+@@ -604,6 +653,7 @@ int intf_sys_t::pace()
+             {
+                 msg_Warn( m_module, "Chromecast direct play failed, launching the receiver again" );
+                 m_appTransportId = "";
++                m_appSessionId = "";
+                 m_mediaSessionId = 0;
+                 m_state = Connected;
+                 /* after the failed app is gone (it closes within a second) */
+@@ -836,6 +886,7 @@ bool intf_sys_t::processReceiverMessage( const castchannel::CastMessage& msg )
+             {
+                 msg_Dbg( m_module, "Media receiver application was already running" );
+                 m_appTransportId = (const char*)(*p_app)["transportId"];
++                appSessionFrom( (*p_app)["sessionId"] );
+                 m_communication->msgConnect( m_appTransportId );
+                 setState( Ready );
+             }
+@@ -851,6 +902,7 @@ bool intf_sys_t::processReceiverMessage( const castchannel::CastMessage& msg )
+                 msg_Dbg( m_module, "Media receiver application has been started." );
+                 m_launch_retried = false; /* PiecePlay: a later launch may retry again */
+                 m_appTransportId = (const char*)(*p_app)["transportId"];
++                appSessionFrom( (*p_app)["sessionId"] );
+                 m_communication->msgConnect( m_appTransportId );
+                 setState( Ready );
+             }
+@@ -868,6 +920,7 @@ bool intf_sys_t::processReceiverMessage( const castchannel::CastMessage& msg )
+                  * closed its app: retry with the remux (pace()) */
+                 msg_Warn( m_module, "Media receiver application got closed, direct play failed" );
+                 m_appTransportId = "";
++                m_appSessionId = "";
+                 m_mediaSessionId = 0;
+                 setState( LoadFailed );
+             }
+@@ -876,6 +929,7 @@ bool intf_sys_t::processReceiverMessage( const castchannel::CastMessage& msg )
+                 msg_Warn( m_module, "Media receiver application got closed." );
+                 setState( Stopped );
+                 m_appTransportId = "";
++                m_appSessionId = "";
+                 m_mediaSessionId = 0;
+             }
+             break;
+@@ -915,6 +969,7 @@ bool intf_sys_t::processReceiverMessage( const castchannel::CastMessage& msg )
+             else
+             {
+                 m_appTransportId = "";
++                m_appSessionId = "";
+                 m_mediaSessionId = 0;
+                 setState( Dead );
+                 ret = false;
+@@ -1139,6 +1194,7 @@ void intf_sys_t::processConnectionMessage( const castchannel::CastMessage& msg )
+         // From this point on, we need to relaunch the media receiver app
+         vlc_mutex_locker locker(&m_lock);
+         m_appTransportId = "";
++        m_appSessionId = "";
+         m_mediaSessionId = 0;
+         setState( Connected );
+     }
+-- 
+2.43.0
+
