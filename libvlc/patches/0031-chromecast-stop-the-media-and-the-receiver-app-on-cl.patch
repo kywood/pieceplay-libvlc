@@ -1,6 +1,7 @@
 From 141d699b2d0f12ff1445db2d2a400c55756129b9 Mon Sep 17 00:00:00 2001
-From: PiecePlay <build@localhost>
-Date: Fri, 11 Dec 2026 06:13:35 +0000
+Message-Id: <141d699b2d0f12ff1445db2d2a400c55756129b9.1796400000.git.build@localhost>
+From: PiecePlay LibVLC build <build@localhost>
+Date: Sat, 4 Jul 2026 16:12:55 +0000
 Subject: [PATCH] chromecast: stop the media and the receiver app on close
 
 The TV stayed on the last frame after the sender went away: the close sent
