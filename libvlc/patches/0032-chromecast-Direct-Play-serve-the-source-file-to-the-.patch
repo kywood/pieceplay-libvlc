@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Message-Id: <pieceplay-0032-direct-play-receiver-only.1796400000.git.build@localhost>
+From: PiecePlay LibVLC build <build@localhost>
+Date: Sat, 4 Jul 2026 16:12:56 +0000
+Subject: [PATCH] chromecast: Direct Play: serve the source file to the
+ receiver only
+
+VLC's httpd listens on every address (http-host is empty) on port 8010,
+so any host of the network that learnt the random path could read the
+whole source file while a Direct Play runs. Refuse (403) a client whose
+address is not the receiver's (the one the renderer was found at).
+
+Message-Id: <pieceplay-0032-direct-play-receiver-only.1796400000.git.build@localhost>
+---
+ modules/stream_out/chromecast/chromecast.h    |  1 +
+ .../stream_out/chromecast/chromecast_ctrl.cpp | 26 +++++++++++++++++++
+ 2 files changed, 27 insertions(+)
+
+diff --git a/modules/stream_out/chromecast/chromecast.h b/modules/stream_out/chromecast/chromecast.h
+index 4550d4a..9dba353 100644
+--- a/modules/stream_out/chromecast/chromecast.h
++++ b/modules/stream_out/chromecast/chromecast.h
+@@ -186,6 +186,7 @@ struct intf_sys_t
+     bool setDirect(const char *psz_uri, const char *psz_mime, vlc_tick_t start);
+     void requestSeek(vlc_tick_t time);
+     bool isDirect() const;
++    bool direct_client_is_receiver(httpd_client_t *cl) const;
+     int  direct_http(httpd_client_t *cl, httpd_message_t *answer,
+                      const httpd_message_t *query);
+ 
+diff --git a/modules/stream_out/chromecast/chromecast_ctrl.cpp b/modules/stream_out/chromecast/chromecast_ctrl.cpp
+index 3b63e1b..f20c505 100644
+--- a/modules/stream_out/chromecast/chromecast_ctrl.cpp
++++ b/modules/stream_out/chromecast/chromecast_ctrl.cpp
+@@ -41,6 +41,7 @@
+ #include <vlc_fixups.h>
+ #include <vlc_stream.h>
+ #include <vlc_rand.h>
++#include <vlc_network.h>
+ 
+ #include "../../misc/webservices/json.h"
+ 
+@@ -1556,6 +1557,21 @@ static int direct_parse_range( const char *psz, uint64_t size,
+     return 1;
+ }
+ 
++/* Whether the client of a Direct Play request is the receiver (its address is
++ * the one the renderer was found at; an IPv4 address mapped in IPv6 counts as
++ * the IPv4 address). Called without m_lock: m_device_addr never changes. */
++bool intf_sys_t::direct_client_is_receiver( httpd_client_t *cl ) const
++{
++    char psz_ip[NI_MAXNUMERICHOST];
++    int i_port;
++    if( httpd_ClientIP( cl, psz_ip, &i_port ) == NULL )
++        return false;
++    const char *psz = psz_ip;
++    if( !strncasecmp( psz, "::ffff:", 7 ) && strchr( psz + 7, '.' ) != NULL )
++        psz += 7;
++    return !m_device_addr.empty() && m_device_addr == psz;
++}
++
+ static int direct_http_cb( httpd_callback_sys_t *data, httpd_client_t *cl,
+                            httpd_message_t *answer, const httpd_message_t *query )
+ {
+@@ -1599,6 +1615,16 @@ int intf_sys_t::direct_http( httpd_client_t *cl, httpd_message_t *answer,
+             vlc_stream_Delete( p_old );
+ 
+         httpd_MsgAdd( answer, "Connection", "close" );
++        /* The source file goes to the receiver only: httpd listens on every
++         * address ("http-host" is empty), so another host of the network that
++         * learnt the path must not read the file. */
++        if( !direct_client_is_receiver( cl ) )
++        {
++            msg_Warn( m_module, "direct play: refused a client that is not the receiver" );
++            answer->i_status = 403;
++            httpd_MsgAdd( answer, "Content-Length", "0" );
++            return VLC_SUCCESS;
++        }
+         if( uri.empty() || size == 0 )
+         {
+             answer->i_status = 404;
+-- 
+2.43.0
+
